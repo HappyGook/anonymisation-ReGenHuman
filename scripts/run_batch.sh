@@ -13,6 +13,10 @@ OUTPUT_DIR="${3:-runs/batch_01}"
 VARIANT="${VARIANT:-structhuman}"
 SEED="${SEED:-}"
 
+INDEX=0
+FAILED=0
+KEEP_WORK="${KEEP_WORK:-1}"
+
 # Rate at which ReGenHuman generates (source frames are sub-sampled to this).
 # 8 fps = stride 3 for 24 fps sources. Output is interpolated back to source fps.
 GEN_FPS="${GEN_FPS:-24}"
@@ -23,6 +27,15 @@ INTERPOLATE="${INTERPOLATE:-0}"
 
 PYTHON="${PYTHON:-python}"
 
+# RESUME=1 keeps existing work dirs and passes --resume to demo.py, so frames /
+# pose / SAM3 masks / overlays from a previous (failed) run are reused.
+RESUME="${RESUME:-0}"
+
+# Wan weights are already in models/: don't let DiffSynth hit the ModelScope
+# API on every run (it lists the repo even when cached -> 403 rate limit).
+# Set DIFFSYNTH_SKIP_DOWNLOAD=false for the very first download.
+export DIFFSYNTH_SKIP_DOWNLOAD="${DIFFSYNTH_SKIP_DOWNLOAD:-true}"
+
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_DIR="$(cd -- "$SCRIPT_DIR/.." && pwd)"
 LORA="${LORA:-$PROJECT_DIR/scripts/outputs/structhuman_lora_14b_resume/lora/step-4249.safetensors}"
@@ -32,6 +45,8 @@ cd "$PROJECT_DIR"
 # --------------------------------------------------
 # Directories
 # --------------------------------------------------
+
+mkdir -p "$OUTPUT_DIR/work" "$OUTPUT_DIR/conditioning"
 
 mkdir -p \
     "$OUTPUT_DIR/prompts" \
@@ -109,7 +124,10 @@ fi
 INDEX=0
 FAILED=0
 
-while IFS= read -r VIDEO || [[ -n "$VIDEO" ]]; do
+EXPECTED="$(grep -c . "$MANIFEST" || true)"
+declare -a FAILED_LIST=()
+
+while IFS= read -r -u 3 VIDEO || [[ -n "$VIDEO" ]]; do
     [[ -z "$VIDEO" ]] && continue
 
     INDEX=$((INDEX + 1))
@@ -122,22 +140,24 @@ while IFS= read -r VIDEO || [[ -n "$VIDEO" ]]; do
     LOG_FILE="$OUTPUT_DIR/logs/$ID.log"
     RAW_OUT="$OUTPUT_DIR/raw/$ID.mp4"
     FINAL_OUT="$OUTPUT_DIR/final/$ID.mp4"
+    WORK_DIR="$OUTPUT_DIR/work/$ID"
+    COND_OUT="$OUTPUT_DIR/conditioning/$ID.mp4"
 
     echo
     echo "=================================================="
-    echo "[$INDEX/$COUNT] ReGenHuman: $VIDEO"
+    echo "[$INDEX/$EXPECTED] ReGenHuman: $VIDEO"
     echo "=================================================="
 
     if [[ ! -s "$PROMPT_FILE" ]]; then
         echo "ERROR: no prompt for $VIDEO (generation failed)"
-        FAILED=$((FAILED + 1))
+        FAILED=$((FAILED + 1)); FAILED_LIST+=("$ID")
         continue
     fi
 
     # ---- derive frame settings from the video itself ----
-    if ! read -r TOTAL_FRAMES SRC_FPS < <(probe_video "$VIDEO"); then
+    if ! read -r TOTAL_FRAMES SRC_FPS < <(probe_video "$VIDEO" </dev/null); then
         echo "ERROR: could not probe $VIDEO with ffprobe"
-        FAILED=$((FAILED + 1))
+        FAILED=$((FAILED + 1)); FAILED_LIST+=("$ID")
         continue
     fi
 
@@ -152,6 +172,11 @@ while IFS= read -r VIDEO || [[ -n "$VIDEO" ]]; do
     echo "Prompt:"
     cat "$PROMPT_FILE"
 
+    if [[ "$RESUME" == "1" ]]; then
+        rm -f "$RAW_OUT" "$FINAL_OUT" "$COND_OUT"
+    else
+        rm -rf "$WORK_DIR" "$RAW_OUT" "$FINAL_OUT" "$COND_OUT"
+    fi
     DEMO_ARGS=(
         --input "$VIDEO"
         --variant "$VARIANT"
@@ -160,47 +185,74 @@ while IFS= read -r VIDEO || [[ -n "$VIDEO" ]]; do
         --num_frames "$NUM_FRAMES"
         --fps_out "$FPS_OUT"
         --lora "$LORA"
+        --work_dir "$WORK_DIR"
         --output "$RAW_OUT"
     )
     if [[ -n "$STEPS" ]]; then
         DEMO_ARGS+=(--steps "$STEPS")
     fi
+    if [[ "$RESUME" == "1" ]]; then
+        DEMO_ARGS+=(--resume)
+    fi
 
-    if ! "$PYTHON" demo.py "${DEMO_ARGS[@]}" > "$LOG_FILE" 2>&1; then
+    if ! "$PYTHON" demo.py "${DEMO_ARGS[@]}" > "$LOG_FILE" 2>&1 </dev/null; then
         echo "ERROR: ReGenHuman failed for $VIDEO"
         tail -n 50 "$LOG_FILE"
-        FAILED=$((FAILED + 1))
+        FAILED=$((FAILED + 1)); FAILED_LIST+=("$ID")
         continue
     fi
 
-    # ---- interpolate back to the source frame rate ----
-    if [[ "$INTERPOLATE" == "1" ]]; then
-        if ! ffmpeg -y -loglevel error -i "$RAW_OUT" \
+    if [[ -s "$WORK_DIR/conditioning.mp4" ]]; then
+        cp "$WORK_DIR/conditioning.mp4" "$COND_OUT"
+    else
+        echo "ERROR: $WORK_DIR/conditioning.mp4 missing for $VIDEO"
+        FAILED=$((FAILED + 1)); FAILED_LIST+=("$ID")
+        continue
+    fi
+
+    # interpolate only if frames were actually subsampled
+    if [[ "$INTERPOLATE" == "1" && "$STRIDE" -gt 1 ]]; then
+        if ! ffmpeg -nostdin -y -loglevel error -i "$RAW_OUT" \
             -vf "minterpolate=fps=${SRC_FPS}:mi_mode=mci:mc_mode=aobmc:vsbmc=1" \
             -c:v libx264 -crf 16 -pix_fmt yuv420p "$FINAL_OUT" \
-            >> "$LOG_FILE" 2>&1; then
+            >> "$LOG_FILE" 2>&1 </dev/null; then
             echo "ERROR: interpolation failed for $VIDEO (raw output kept: $RAW_OUT)"
-            FAILED=$((FAILED + 1))
+            FAILED=$((FAILED + 1)); FAILED_LIST+=("$ID")
             continue
         fi
+    else
+        cp "$RAW_OUT" "$FINAL_OUT"
+    fi
+    if [[ "$KEEP_WORK" != "1" ]]; then
+        rm -rf "$WORK_DIR/frames" "$WORK_DIR/pose" "$WORK_DIR/depth" "$WORK_DIR/overlay"
     fi
 
     echo "Successfully processed: $VIDEO"
 
-done < "$MANIFEST"
+done 3< "$MANIFEST"
 
 # --------------------------------------------------
-# Summary
+# Verification + summary
 # --------------------------------------------------
+
+N_RAW="$(find "$OUTPUT_DIR/raw" -name '*.mp4' | wc -l)"
+N_COND="$(find "$OUTPUT_DIR/conditioning" -name '*.mp4' | wc -l)"
+N_FINAL="$(find "$OUTPUT_DIR/final" -name '*.mp4' | wc -l)"
 
 echo
 echo "=================================================="
 echo "Batch completed."
-echo "Selected videos: $INDEX"
-echo "Failures:        $FAILED"
+echo "Requested:        $COUNT"
+echo "In manifest:      $EXPECTED"
+echo "Processed:        $INDEX"
+echo "raw / cond / final: $N_RAW / $N_COND / $N_FINAL"
+echo "Failures:         $FAILED"
+if (( FAILED > 0 )); then
+    echo "Failed IDs:       ${FAILED_LIST[*]}"
+fi
 echo "Output directory: $OUTPUT_DIR"
 echo "=================================================="
 
-if (( FAILED > 0 )); then
+if (( INDEX != EXPECTED || N_RAW != EXPECTED || N_COND != EXPECTED || FAILED > 0 )); then
     exit 1
 fi
