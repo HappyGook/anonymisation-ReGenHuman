@@ -1,4 +1,40 @@
 #!/usr/bin/env bash
+#
+# Batch anonymisation with one prompt per <=49-frame segment.
+#
+#   1. sample   COUNT videos from INPUT_DIR            (scripts/sample_videos.py)
+#   2. split    each video into segments that give at most SEGMENT_FRAMES
+#               frames after sub-sampling, i.e. SEGMENT_FRAMES * stride source
+#               frames each; the shorter tail is kept   (scripts/split_clips.py)
+#   3. prompt   one Qwen3-VL caption per segment, model loaded once
+#                                                       (scripts/generate_prompt.py)
+#   4. anonymise each segment as one clip with its own prompt; segments fit in
+#               one Wan window, so demo.py does no further chunking (demo.py)
+#   5. join     segment outputs (and conditioning videos) back into one video
+#               per input with ffmpeg concat, then optionally interpolate
+#
+# Segments are generated independently (no temporal carry-over), so the
+# person's appearance can change at segment boundaries.
+#
+# Usage:
+#   bash scripts/run_batch.sh INPUT_DIR COUNT [OUTPUT_DIR]
+#
+# Environment (defaults in brackets):
+#   VARIANT [structhuman]  SEED [random]  GEN_FPS [24]  STEPS [demo.py default]
+#   SEGMENT_FRAMES [49]  sampled frames per segment; keep <= 49 (the chunk size)
+#   INTERPOLATE [0]  KEEP_WORK [1]  RESUME [0]  LORA  PYTHON [python]
+#
+# Output layout (ID = <NNN>_<video-stem>, SEG = <ID>_s<KKK>):
+#   manifest.txt            sampled source videos, one per line
+#   segments.txt            all segment files, one per line (prompt manifest)
+#   segments/SEG.mp4        source segments
+#   prompts/SEG.txt         per-segment prompt
+#   work/ID/sKKK/           demo.py work dir of one segment (output.mp4,
+#                           conditioning.mp4, frames, masks, meta.json, ...)
+#   raw/ID.mp4              joined generated video
+#   conditioning/ID.mp4     joined conditioning video
+#   final/ID.mp4            raw/ID.mp4, interpolated to source fps if INTERPOLATE=1
+#   logs/ID.log             demo.py logs of all segments of ID
 
 set -Eeuo pipefail
 
@@ -22,6 +58,9 @@ KEEP_WORK="${KEEP_WORK:-1}"
 GEN_FPS="${GEN_FPS:-24}"
 # Optional override for diffusion steps (empty = demo.py default)
 STEPS="${STEPS:-}"
+# Sampled frames per segment; each segment gets its own prompt. Keep <= 49 so
+# demo.py generates it in a single window (no chunking inside a segment).
+SEGMENT_FRAMES="${SEGMENT_FRAMES:-49}"
 # Set INTERPOLATE=0 to skip the ffmpeg interpolation step
 INTERPOLATE="${INTERPOLATE:-0}"
 
@@ -49,12 +88,14 @@ cd "$PROJECT_DIR"
 mkdir -p "$OUTPUT_DIR/work" "$OUTPUT_DIR/conditioning"
 
 mkdir -p \
+    "$OUTPUT_DIR/segments" \
     "$OUTPUT_DIR/prompts" \
     "$OUTPUT_DIR/logs" \
     "$OUTPUT_DIR/raw" \
     "$OUTPUT_DIR/final"
 
 MANIFEST="$OUTPUT_DIR/manifest.txt"
+SEG_MANIFEST="$OUTPUT_DIR/segments.txt"
 
 # --------------------------------------------------
 # Helpers
@@ -75,6 +116,28 @@ probe_video() {
         return 1
     fi
     echo "$total $fps"
+}
+
+# Frame stride that brings a source fps down to GEN_FPS (>= 1)
+gen_stride() {
+    awk -v f="$1" -v t="$GEN_FPS" 'BEGIN{s=int(f/t+0.5); if(s<1)s=1; print s}'
+}
+
+# concat_videos OUT IN... : join same-format clips without re-encoding
+concat_videos() {
+    local out="$1" list
+    shift
+    list="$(mktemp)"
+    local f abs
+    for f in "$@"; do
+        # concat resolves relative paths against the list file: use absolute ones
+        abs="$(cd -- "$(dirname -- "$f")" && pwd)/$(basename -- "$f")"
+        printf "file '%s'\n" "${abs//\'/\'\\\'\'}" >> "$list"
+    done
+    if ffmpeg -nostdin -y -loglevel error -f concat -safe 0 -i "$list" -c copy "$out"; then
+        rm -f "$list"; return 0
+    fi
+    rm -f "$list"; return 1
 }
 
 # --------------------------------------------------
@@ -99,7 +162,48 @@ echo "Selected videos:"
 cat "$MANIFEST"
 
 # --------------------------------------------------
-# 2. Generate prompts for ALL videos (model loaded once).
+# 2. Split every video into segments of SEGMENT_FRAMES * stride source
+#    frames (CPU only). The stride is the one ReGenHuman will sample with,
+#    so each segment gives <= SEGMENT_FRAMES generated frames.
+# --------------------------------------------------
+
+echo
+echo "Splitting videos into segments of <= $SEGMENT_FRAMES generated frames ..."
+
+: > "$SEG_MANIFEST"
+INDEX=0
+while IFS= read -r -u 3 VIDEO || [[ -n "$VIDEO" ]]; do
+    [[ -z "$VIDEO" ]] && continue
+    INDEX=$((INDEX + 1))
+    NAME="$(basename "$VIDEO")"
+    ID="$(printf '%03d_%s' "$INDEX" "${NAME%.*}")"
+
+    if [[ "$RESUME" != "1" ]]; then
+        rm -f "$OUTPUT_DIR/segments/${ID}"_s*.mp4
+    fi
+
+    if ! read -r _ SRC_FPS < <(probe_video "$VIDEO" </dev/null); then
+        echo "WARNING: could not probe $VIDEO, not splitting it"
+        continue
+    fi
+    if ! "$PYTHON" scripts/split_clips.py \
+        --input "$VIDEO" \
+        --out_dir "$OUTPUT_DIR/segments" \
+        --stride "$(gen_stride "$SRC_FPS")" \
+        --num_frames "$SEGMENT_FRAMES" \
+        --keep_tail \
+        --name "$ID" </dev/null; then
+        echo "WARNING: splitting failed for $VIDEO"
+        rm -f "$OUTPUT_DIR/segments/${ID}"_s*.mp4
+        continue
+    fi
+    find "$OUTPUT_DIR/segments" -name "${ID}_s*.mp4" | sort >> "$SEG_MANIFEST"
+done 3< "$MANIFEST"
+
+echo "Segments: $(grep -c . "$SEG_MANIFEST" || true)"
+
+# --------------------------------------------------
+# 3. Generate one prompt per segment (model loaded once).
 #    The process exits afterwards, freeing the GPU for ReGenHuman.
 # --------------------------------------------------
 
@@ -109,7 +213,8 @@ echo "Generating prompts with Qwen3-VL ..."
 PROMPT_LOG="$OUTPUT_DIR/logs/prompt_generation.log"
 
 if ! "$PYTHON" scripts/generate_prompt.py \
-    --manifest "$MANIFEST" \
+    --manifest "$SEG_MANIFEST" \
+    --name-by-stem \
     --output-dir "$OUTPUT_DIR/prompts" \
     --style-reference assets/examples/sample_caption.txt \
     > "$PROMPT_LOG" 2>&1; then
@@ -118,7 +223,7 @@ if ! "$PYTHON" scripts/generate_prompt.py \
 fi
 
 # --------------------------------------------------
-# 3. Run ReGenHuman on each video
+# 4.+5. Run ReGenHuman on each segment, then join the segments per video
 # --------------------------------------------------
 
 INDEX=0
@@ -136,7 +241,6 @@ while IFS= read -r -u 3 VIDEO || [[ -n "$VIDEO" ]]; do
     STEM="${NAME%.*}"
     ID="$(printf '%03d_%s' "$INDEX" "$STEM")"
 
-    PROMPT_FILE="$OUTPUT_DIR/prompts/$ID.txt"
     LOG_FILE="$OUTPUT_DIR/logs/$ID.log"
     RAW_OUT="$OUTPUT_DIR/raw/$ID.mp4"
     FINAL_OUT="$OUTPUT_DIR/final/$ID.mp4"
@@ -148,12 +252,6 @@ while IFS= read -r -u 3 VIDEO || [[ -n "$VIDEO" ]]; do
     echo "[$INDEX/$EXPECTED] ReGenHuman: $VIDEO"
     echo "=================================================="
 
-    if [[ ! -s "$PROMPT_FILE" ]]; then
-        echo "ERROR: no prompt for $VIDEO (generation failed)"
-        FAILED=$((FAILED + 1)); FAILED_LIST+=("$ID")
-        continue
-    fi
-
     # ---- derive frame settings from the video itself ----
     if ! read -r TOTAL_FRAMES SRC_FPS < <(probe_video "$VIDEO" </dev/null); then
         echo "ERROR: could not probe $VIDEO with ffprobe"
@@ -161,51 +259,101 @@ while IFS= read -r -u 3 VIDEO || [[ -n "$VIDEO" ]]; do
         continue
     fi
 
-    STRIDE="$(awk -v f="$SRC_FPS" -v t="$GEN_FPS" \
-        'BEGIN{s=int(f/t+0.5); if(s<1)s=1; print s}')"
-    NUM_FRAMES=$(( (TOTAL_FRAMES + STRIDE - 1) / STRIDE ))   # ceil
+    STRIDE="$(gen_stride "$SRC_FPS")"
     FPS_OUT="$(awk -v f="$SRC_FPS" -v s="$STRIDE" 'BEGIN{printf "%.4f", f/s}')"
 
+    SEGMENTS=()
+    while IFS= read -r SEG; do
+        SEGMENTS+=("$SEG")
+    done < <(find "$OUTPUT_DIR/segments" -name "${ID}_s*.mp4" | sort)
+
     echo "Source: $TOTAL_FRAMES frames @ ${SRC_FPS} fps"
-    echo "Using : stride=$STRIDE, num_frames=$NUM_FRAMES, fps_out=$FPS_OUT"
+    echo "Using : stride=$STRIDE, ${#SEGMENTS[@]} segment(s) of <= $SEGMENT_FRAMES frames, fps_out=$FPS_OUT"
 
-    echo "Prompt:"
-    cat "$PROMPT_FILE"
-
-    if [[ "$RESUME" == "1" ]]; then
-        rm -f "$RAW_OUT" "$FINAL_OUT" "$COND_OUT"
-    else
-        rm -rf "$WORK_DIR" "$RAW_OUT" "$FINAL_OUT" "$COND_OUT"
-    fi
-    DEMO_ARGS=(
-        --input "$VIDEO"
-        --variant "$VARIANT"
-        --prompt "$(cat "$PROMPT_FILE")"
-        --frame_stride "$STRIDE"
-        --num_frames "$NUM_FRAMES"
-        --fps_out "$FPS_OUT"
-        --lora "$LORA"
-        --work_dir "$WORK_DIR"
-        --output "$RAW_OUT"
-    )
-    if [[ -n "$STEPS" ]]; then
-        DEMO_ARGS+=(--steps "$STEPS")
-    fi
-    if [[ "$RESUME" == "1" ]]; then
-        DEMO_ARGS+=(--resume)
-    fi
-
-    if ! "$PYTHON" demo.py "${DEMO_ARGS[@]}" > "$LOG_FILE" 2>&1 </dev/null; then
-        echo "ERROR: ReGenHuman failed for $VIDEO"
-        tail -n 50 "$LOG_FILE"
+    if (( ${#SEGMENTS[@]} == 0 )); then
+        echo "ERROR: no segments for $VIDEO (splitting failed)"
         FAILED=$((FAILED + 1)); FAILED_LIST+=("$ID")
         continue
     fi
 
-    if [[ -s "$WORK_DIR/conditioning.mp4" ]]; then
-        cp "$WORK_DIR/conditioning.mp4" "$COND_OUT"
-    else
-        echo "ERROR: $WORK_DIR/conditioning.mp4 missing for $VIDEO"
+    rm -f "$RAW_OUT" "$FINAL_OUT" "$COND_OUT"
+    if [[ "$RESUME" != "1" ]]; then
+        rm -rf "$WORK_DIR"
+    fi
+    : > "$LOG_FILE"
+
+    # ---- anonymise each segment with its own prompt ----
+    SEG_OUTS=()
+    SEG_CONDS=()
+    SEG_FAILED=0
+    for SEG in "${SEGMENTS[@]}"; do
+        SEG_STEM="$(basename "$SEG" .mp4)"
+        SEG_KEY="${SEG_STEM##*_}"                       # sKKK
+        SEG_WORK="$WORK_DIR/$SEG_KEY"
+        SEG_OUT="$SEG_WORK/output.mp4"
+        PROMPT_FILE="$OUTPUT_DIR/prompts/$SEG_STEM.txt"
+
+        echo "--- segment $SEG_KEY ---"
+        echo "=== segment $SEG_KEY: $SEG ===" >> "$LOG_FILE"
+
+        if [[ ! -s "$PROMPT_FILE" ]]; then
+            echo "ERROR: no prompt for $SEG (generation failed)"
+            SEG_FAILED=1; break
+        fi
+        echo "Prompt:"
+        cat "$PROMPT_FILE"
+
+        # RESUME=1: a segment whose output already exists is not regenerated
+        if [[ "$RESUME" == "1" && -s "$SEG_OUT" && -s "$SEG_WORK/conditioning.mp4" ]]; then
+            echo "Reusing existing $SEG_OUT"
+        else
+            DEMO_ARGS=(
+                --input "$SEG"
+                --variant "$VARIANT"
+                --prompt "$(cat "$PROMPT_FILE")"
+                --frame_stride "$STRIDE"
+                --num_frames "$SEGMENT_FRAMES"
+                --fps_out "$FPS_OUT"
+                --lora "$LORA"
+                --work_dir "$SEG_WORK"
+                --output "$SEG_OUT"
+            )
+            if [[ -n "$STEPS" ]]; then
+                DEMO_ARGS+=(--steps "$STEPS")
+            fi
+            if [[ "$RESUME" == "1" ]]; then
+                DEMO_ARGS+=(--resume)
+            fi
+
+            if ! "$PYTHON" demo.py "${DEMO_ARGS[@]}" >> "$LOG_FILE" 2>&1 </dev/null; then
+                echo "ERROR: ReGenHuman failed for $SEG"
+                tail -n 50 "$LOG_FILE"
+                SEG_FAILED=1; break
+            fi
+        fi
+
+        if [[ ! -s "$SEG_WORK/conditioning.mp4" ]]; then
+            echo "ERROR: $SEG_WORK/conditioning.mp4 missing for $SEG"
+            SEG_FAILED=1; break
+        fi
+        SEG_OUTS+=("$SEG_OUT")
+        SEG_CONDS+=("$SEG_WORK/conditioning.mp4")
+
+        if [[ "$KEEP_WORK" != "1" ]]; then
+            rm -rf "$SEG_WORK/frames" "$SEG_WORK/pose" "$SEG_WORK/depth" "$SEG_WORK/overlay"
+        fi
+    done
+
+    if (( SEG_FAILED )); then
+        FAILED=$((FAILED + 1)); FAILED_LIST+=("$ID")
+        continue
+    fi
+
+    # ---- join segments back into one video ----
+    if ! concat_videos "$RAW_OUT" "${SEG_OUTS[@]}" >> "$LOG_FILE" 2>&1 \
+        || ! concat_videos "$COND_OUT" "${SEG_CONDS[@]}" >> "$LOG_FILE" 2>&1; then
+        echo "ERROR: joining segments failed for $VIDEO (see $LOG_FILE)"
+        rm -f "$RAW_OUT" "$COND_OUT"
         FAILED=$((FAILED + 1)); FAILED_LIST+=("$ID")
         continue
     fi
@@ -222,9 +370,6 @@ while IFS= read -r -u 3 VIDEO || [[ -n "$VIDEO" ]]; do
         fi
     else
         cp "$RAW_OUT" "$FINAL_OUT"
-    fi
-    if [[ "$KEEP_WORK" != "1" ]]; then
-        rm -rf "$WORK_DIR/frames" "$WORK_DIR/pose" "$WORK_DIR/depth" "$WORK_DIR/overlay"
     fi
 
     echo "Successfully processed: $VIDEO"

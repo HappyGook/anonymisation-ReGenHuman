@@ -74,6 +74,13 @@ conditioning video, `meta.json` provenance) are automatically saved in
 - **Longer videos** than 49 frames are generated in overlapping chunks with
   temporal carry-over (`--chunk_size`, `--frame_overlap`); ReGenHuman has not been tested on >49-frame
   outputs.
+- **Batch processing** (`scripts/run_batch.sh INPUT_DIR COUNT [OUTPUT_DIR]`)
+  takes another route for long videos: each sampled video is split into
+  segments of <=49 generated frames, each segment gets its own Qwen3-VL
+  prompt and is anonymised in one pass, and the results are concatenated.
+  Segments are independent (no carry-over), so appearance may change at
+  segment boundaries. Options and output layout are documented in the
+  script header.
 - **Privacy guard**: if the segmenter finds no person in some frames,
   StructHuman refuses to proceed (the original person would leak into the
   conditioning). Check `runs/.../masks/` when that

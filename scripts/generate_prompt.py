@@ -6,13 +6,15 @@ Qwen3-VL model, loaded in-process via transformers (no server, no API).
 The model is loaded ONCE and used for every video in the manifest.
 
 Usage:
-    python scripts/generate_prompt_video.py \
+    python scripts/generate_prompt.py \
         --manifest runs/batch_01/manifest.txt \
         --output-dir runs/batch_01/prompts \
         --style-reference assets/examples/sample_caption.txt
 
 Output files are named <NNN>_<video-stem>.txt (NNN = 1-based line number in
-the manifest), matching the IDs used by the pipeline shell script.
+the manifest). With --name-by-stem they are named <video-stem>.txt instead;
+scripts/run_batch.sh uses this for its per-segment manifest, whose segment
+files are already named <NNN>_<video-stem>_s<KKK>.mp4.
 """
 
 import argparse
@@ -138,6 +140,9 @@ def main() -> None:
     p.add_argument("--max-frames", type=int, default=64)
     p.add_argument("--short-side", type=int, default=360)
     p.add_argument("--max-new-tokens", type=int, default=400)
+    p.add_argument("--name-by-stem", action="store_true",
+                   help="Name outputs <video-stem>.txt instead of <NNN>_<video-stem>.txt "
+                        "(stems in the manifest must be unique).")
     args = p.parse_args()
 
     style_reference = ""
@@ -157,7 +162,7 @@ def main() -> None:
 
     failed = 0
     for index, video in enumerate(videos, start=1):
-        vid_id = f"{index:03d}_{video.stem}"
+        vid_id = video.stem if args.name_by_stem else f"{index:03d}_{video.stem}"
         out_file = args.output_dir / f"{vid_id}.txt"
         log(f"[{vid_id}] {video}")
         try:

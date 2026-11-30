@@ -8,6 +8,7 @@ from the conditioning frames.
 """
 
 import gc
+import os
 from pathlib import Path
 from typing import List
 
@@ -15,6 +16,33 @@ from . import chunked, config
 
 WAN_REPO = "Wan-AI/Wan2.1-VACE-14B"
 TOKENIZER_REPO = "Wan-AI/Wan2.1-T2V-1.3B"
+# DiffSynth redirects the T5 and VAE .pth files to safetensors copies here.
+CONVERTED_REPO = "DiffSynth-Studio/Wan-Series-Converted-Safetensors"
+
+
+def _skip_download() -> bool:
+    return os.environ.get("DIFFSYNTH_SKIP_DOWNLOAD", "").lower() == "true"
+
+
+def _find_local(root: Path, candidates, directory: bool = False):
+    """Return the first local match of (repo, glob pattern) under ``root``.
+
+    A pattern matching several files (sharded DiT) returns the sorted list.
+    """
+    for repo, pattern in candidates:
+        if directory:
+            path = root / repo / pattern
+            if path.is_dir():
+                return str(path)
+            continue
+        matches = sorted(str(p) for p in (root / repo).glob(pattern) if p.is_file())
+        if matches:
+            return matches[0] if len(matches) == 1 else matches
+    tried = ", ".join(str(root / repo / pattern) for repo, pattern in candidates)
+    raise FileNotFoundError(
+        f"DIFFSYNTH_SKIP_DOWNLOAD=true but no local model file found (tried: {tried}). "
+        "Run once with DIFFSYNTH_SKIP_DOWNLOAD=false to download the weights."
+    )
 
 
 def load_pipeline(lora_path: Path, wan_dir: Path = None):
@@ -30,6 +58,26 @@ def load_pipeline(lora_path: Path, wan_dir: Path = None):
             ModelConfig(path=str(base / "Wan2.1_VAE.pth")),
         ]
         tokenizer_config = ModelConfig(path=str(base / "google" / "umt5-xxl"))
+    elif _skip_download():
+        # DiffSynth (a6884f6) only resolves model_id/origin_file_pattern to a
+        # file path inside its download step, so with DIFFSYNTH_SKIP_DOWNLOAD
+        # set every ModelConfig keeps path=None and loading crashes. Resolve
+        # the already-downloaded files from disk ourselves instead.
+        root = Path(os.environ.get("DIFFSYNTH_MODEL_BASE_PATH") or config.WAN_MODELS_DIR)
+        model_configs = [
+            ModelConfig(path=_find_local(root, [(WAN_REPO, "diffusion_pytorch_model*.safetensors")])),
+            ModelConfig(path=_find_local(root, [
+                (CONVERTED_REPO, "models_t5_umt5-xxl-enc-bf16.safetensors"),
+                (WAN_REPO, "models_t5_umt5-xxl-enc-bf16.pth"),
+            ])),
+            ModelConfig(path=_find_local(root, [
+                (CONVERTED_REPO, "Wan2.1_VAE.safetensors"),
+                (WAN_REPO, "Wan2.1_VAE.pth"),
+            ])),
+        ]
+        tokenizer_config = ModelConfig(
+            path=_find_local(root, [(TOKENIZER_REPO, "google/umt5-xxl")], directory=True),
+        )
     else:
         root = str(config.WAN_MODELS_DIR)
         model_configs = [
