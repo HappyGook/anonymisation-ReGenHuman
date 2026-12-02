@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Cut clips into non-overlapping segments of exactly num_frames * stride
+"""Cut clips into non-overlapping segments of at most num_frames * stride
 source frames, so that each segment yields at most num_frames (49) frames
 once ReGenHuman sub-samples it with the same stride.
 
@@ -16,9 +16,11 @@ Used in two places:
 
        python split_clips.py --in_dir my_clips/ --out_dir data/segments --stride 2
 
-2. Segmented inference (scripts/run_batch.sh). A single video is split and
-   the shorter tail is kept, so the segments cover the whole clip and can be
-   concatenated back after anonymisation:
+2. Segmented inference (scripts/run_batch.sh). A single video is split with
+   --keep_tail, so the segments cover the whole clip and can be concatenated
+   back after anonymisation. The frames are spread evenly over the segments
+   (e.g. 1471 frames -> 31 segments of 47-48 frames instead of 30 x 49 + 1),
+   so there is never a tiny tail segment:
 
        python split_clips.py --input clip.mp4 --out_dir runs/b/segments \\
            --stride 3 --keep_tail --name 001_clip
@@ -32,31 +34,59 @@ import subprocess
 import sys
 from pathlib import Path
 
-import cv2
-
 
 def count_frames(video: Path) -> int:
-    cap = cv2.VideoCapture(str(video))
-    n = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-    cap.release()
-    return n
+    """Real number of video frames, by counting packets with ffprobe
+    (cv2's CAP_PROP_FRAME_COUNT is only an estimate from duration * fps)."""
+    res = subprocess.run(
+        ["ffprobe", "-v", "error", "-select_streams", "v:0", "-count_packets",
+         "-show_entries", "stream=nb_read_packets", "-of", "csv=p=0", str(video)],
+        capture_output=True, text=True)
+    try:
+        return int(res.stdout.strip().split(",")[0])
+    except ValueError:
+        return 0
 
 
-def split_video(video: Path, out_dir: Path, seg_len: int, crf: int,
-                keep_tail: bool, name: str) -> int:
+def segment_bounds(n_frames: int, stride: int, num_frames: int,
+                   keep_tail: bool) -> list[tuple[int, int]]:
+    """(start, length) in source frames of every segment.
+
+    Without keep_tail every segment is exactly num_frames * stride frames and
+    the incomplete tail is dropped. With keep_tail the clip is covered
+    completely and the sampled frames are spread evenly over the segments
+    (lengths differ by at most one sampled frame), so no segment is a tiny
+    tail of 1-2 frames that the captioner and Wan cannot handle.
+    """
+    seg_len = num_frames * stride
+    if not keep_tail:
+        return [(k * seg_len, seg_len) for k in range(n_frames // seg_len)]
+    n_sampled = -(-n_frames // stride)                 # ceil
+    n_seg = -(-n_sampled // num_frames)
+    if n_seg == 0:
+        return []
+    base, extra = divmod(n_sampled, n_seg)
+    bounds, start = [], 0
+    for k in range(n_seg):
+        length = (base + (1 if k < extra else 0)) * stride
+        bounds.append((start, length))
+        start += length
+    return bounds
+
+
+def split_video(video: Path, out_dir: Path, stride: int, num_frames: int,
+                crf: int, keep_tail: bool, name: str) -> int:
     """Write the segments of one video; returns the number of new files."""
     n_frames = count_frames(video)
-    if keep_tail:
-        n_seg = (n_frames + seg_len - 1) // seg_len
-    else:
-        n_seg = n_frames // seg_len  # the incomplete tail is dropped
-    print(f"{video.name}: {n_frames} frames -> {n_seg} segments of <= {seg_len} frames")
+    bounds = segment_bounds(n_frames, stride, num_frames, keep_tail)
+    lengths = sorted({length for _, length in bounds})
+    print(f"{video.name}: {n_frames} frames -> {len(bounds)} segments of "
+          f"{'/'.join(map(str, lengths)) or 0} frames")
     written = 0
-    for k in range(n_seg):
+    for k, (start, seg_len) in enumerate(bounds):
         out = out_dir / f"{name}_s{k:03d}.mp4"
-        if out.exists():
+        if out.exists() and count_frames(out) > 0:
             continue
-        start = k * seg_len
         end = start + seg_len - 1
         cmd = [
             "ffmpeg", "-nostdin", "-y", "-loglevel", "error", "-i", str(video),
@@ -66,9 +96,8 @@ def split_video(video: Path, out_dir: Path, seg_len: int, crf: int,
             str(out),
         ]
         subprocess.run(cmd, check=True)
-        # The container's frame count can be an over-estimate: drop a
-        # trailing segment that ended up past the last real frame.
-        if count_frames(out) == 0:
+        # Safety net: never keep a segment without frames.
+        if count_frames(out) <= 0:
             out.unlink()
             print(f"  {out.name}: empty (frame count over-estimated), removed")
             continue
@@ -97,7 +126,6 @@ def main():
     if args.name and not args.input:
         ap.error("--name can only be used with --input")
 
-    seg_len = args.stride * args.num_frames
     args.out_dir.mkdir(parents=True, exist_ok=True)
     if args.input:
         if not args.input.is_file():
@@ -110,8 +138,8 @@ def main():
 
     total = 0
     for video in videos:
-        total += split_video(video, args.out_dir, seg_len, args.crf,
-                             args.keep_tail, args.name or video.stem)
+        total += split_video(video, args.out_dir, args.stride, args.num_frames,
+                             args.crf, args.keep_tail, args.name or video.stem)
     print(f"done: {total} new segments in {args.out_dir}")
 
 

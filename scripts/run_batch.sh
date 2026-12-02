@@ -66,8 +66,10 @@ INTERPOLATE="${INTERPOLATE:-0}"
 
 PYTHON="${PYTHON:-python}"
 
-# RESUME=1 keeps existing work dirs and passes --resume to demo.py, so frames /
-# pose / SAM3 masks / overlays from a previous (failed) run are reused.
+# RESUME=1 continues an interrupted batch in the same OUTPUT_DIR: it reuses
+# manifest.txt (no new random sample), existing segments and prompts, keeps
+# work dirs and passes --resume to demo.py, so frames / pose / SAM3 masks /
+# overlays and finished segment outputs are reused.
 RESUME="${RESUME:-0}"
 
 # Wan weights are already in models/: don't let DiffSynth hit the ModelScope
@@ -144,19 +146,23 @@ concat_videos() {
 # 1. Sample videos
 # --------------------------------------------------
 
-echo "Sampling $COUNT videos from: $INPUT_DIR"
+if [[ "$RESUME" == "1" && -s "$MANIFEST" ]]; then
+    echo "RESUME=1: reusing the videos in $MANIFEST"
+else
+    echo "Sampling $COUNT videos from: $INPUT_DIR"
 
-SAMPLER_ARGS=(
-    --input-dir "$INPUT_DIR"
-    --count "$COUNT"
-)
+    SAMPLER_ARGS=(
+        --input-dir "$INPUT_DIR"
+        --count "$COUNT"
+    )
 
-if [[ -n "$SEED" ]]; then
-    SAMPLER_ARGS+=(--seed "$SEED")
+    if [[ -n "$SEED" ]]; then
+        SAMPLER_ARGS+=(--seed "$SEED")
+    fi
+
+    "$PYTHON" scripts/sample_videos.py \
+        "${SAMPLER_ARGS[@]}" > "$MANIFEST"
 fi
-
-"$PYTHON" scripts/sample_videos.py \
-    "${SAMPLER_ARGS[@]}" > "$MANIFEST"
 
 echo "Selected videos:"
 cat "$MANIFEST"
@@ -212,12 +218,18 @@ echo "Generating prompts with Qwen3-VL ..."
 
 PROMPT_LOG="$OUTPUT_DIR/logs/prompt_generation.log"
 
-if ! "$PYTHON" scripts/generate_prompt.py \
-    --manifest "$SEG_MANIFEST" \
-    --name-by-stem \
-    --output-dir "$OUTPUT_DIR/prompts" \
-    --style-reference assets/examples/sample_caption.txt \
-    > "$PROMPT_LOG" 2>&1; then
+PROMPT_ARGS=(
+    --manifest "$SEG_MANIFEST"
+    --name-by-stem
+    --output-dir "$OUTPUT_DIR/prompts"
+    --style-reference assets/examples/sample_caption.txt
+)
+if [[ "$RESUME" == "1" ]]; then
+    PROMPT_ARGS+=(--skip-existing)
+fi
+
+if ! "$PYTHON" scripts/generate_prompt.py "${PROMPT_ARGS[@]}" \
+    >> "$PROMPT_LOG" 2>&1; then
     echo "WARNING: some prompts failed, see $PROMPT_LOG"
     tail -n 20 "$PROMPT_LOG"
 fi
@@ -286,6 +298,7 @@ while IFS= read -r -u 3 VIDEO || [[ -n "$VIDEO" ]]; do
     SEG_OUTS=()
     SEG_CONDS=()
     SEG_FAILED=0
+    PREV_PROMPT_FILE=""
     for SEG in "${SEGMENTS[@]}"; do
         SEG_STEM="$(basename "$SEG" .mp4)"
         SEG_KEY="${SEG_STEM##*_}"                       # sKKK
@@ -297,9 +310,16 @@ while IFS= read -r -u 3 VIDEO || [[ -n "$VIDEO" ]]; do
         echo "=== segment $SEG_KEY: $SEG ===" >> "$LOG_FILE"
 
         if [[ ! -s "$PROMPT_FILE" ]]; then
-            echo "ERROR: no prompt for $SEG (generation failed)"
-            SEG_FAILED=1; break
+            if [[ -z "$PREV_PROMPT_FILE" ]]; then
+                echo "ERROR: no prompt for $SEG (generation failed)"
+                SEG_FAILED=1; break
+            fi
+            # Same scene as the segment before: reuse its prompt rather than
+            # losing the whole video to one failed caption.
+            echo "WARNING: no prompt for $SEG_KEY, reusing $(basename "$PREV_PROMPT_FILE")"
+            PROMPT_FILE="$PREV_PROMPT_FILE"
         fi
+        PREV_PROMPT_FILE="$PROMPT_FILE"
         echo "Prompt:"
         cat "$PROMPT_FILE"
 

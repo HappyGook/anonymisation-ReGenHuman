@@ -69,9 +69,17 @@ def shrink_video(video: Path, dst: Path, max_fps: float, max_frames: int,
     frame count, so that every frame in the file is used by the model."""
     duration = probe_duration(video)
     fps = max(min(max_fps, max_frames / max(duration, 0.1)), 0.25)
-    log(f"  duration {duration:.1f}s -> {fps:.2f} fps (~{int(duration * fps)} frames)")
+    # A clip shorter than a few output frames would come out of the fps
+    # filter with 0 frames, which torchcodec cannot open ("Could not seek
+    # file to pts=0"): keep all its source frames instead.
+    if duration * fps < 4:
+        log(f"  duration {duration:.2f}s: short clip, keeping all frames")
+        fps_filter = ""
+    else:
+        log(f"  duration {duration:.1f}s -> {fps:.2f} fps (~{int(duration * fps)} frames)")
+        fps_filter = f"fps={fps:.4f},"
 
-    vf = (f"fps={fps:.4f},"
+    vf = (f"{fps_filter}"
           f"scale='if(gt(iw,ih),-2,{short_side})':'if(gt(iw,ih),{short_side},-2)'")
     subprocess.run(
         ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
@@ -143,6 +151,8 @@ def main() -> None:
     p.add_argument("--name-by-stem", action="store_true",
                    help="Name outputs <video-stem>.txt instead of <NNN>_<video-stem>.txt "
                         "(stems in the manifest must be unique).")
+    p.add_argument("--skip-existing", action="store_true",
+                   help="Keep prompts whose output file already exists and is non-empty.")
     args = p.parse_args()
 
     style_reference = ""
@@ -164,6 +174,9 @@ def main() -> None:
     for index, video in enumerate(videos, start=1):
         vid_id = video.stem if args.name_by_stem else f"{index:03d}_{video.stem}"
         out_file = args.output_dir / f"{vid_id}.txt"
+        if args.skip_existing and out_file.is_file() and out_file.stat().st_size > 0:
+            log(f"[{vid_id}] exists, skipped")
+            continue
         log(f"[{vid_id}] {video}")
         try:
             with tempfile.TemporaryDirectory() as tmp:
