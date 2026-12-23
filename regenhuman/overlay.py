@@ -25,6 +25,31 @@ def _paste_pose(base: np.ndarray, pose: np.ndarray) -> np.ndarray:
     return cv2.add(bg, fg)
 
 
+def clip_pose(pose: np.ndarray, human_mask: np.ndarray, margin: int,
+              min_inside: float = 0.2) -> np.ndarray:
+    """Remove skeleton strokes more than ``margin`` px outside the human mask.
+
+    DWPose extrapolates limbs behind furniture; those strokes land on real
+    background and the model renders them as coloured sticks. A connected
+    skeleton lying mostly outside the mask (< ``min_inside`` of its pixels
+    inside) is kept whole: it may be a person the segmenter missed, and the
+    strokes are then the only cue to redraw them.
+    """
+    h, w = pose.shape[:2]
+    mask = cv2.resize(human_mask, (w, h), interpolation=cv2.INTER_NEAREST)
+    k = 2 * max(int(margin), 0) + 1
+    near = cv2.dilate((mask > 127).astype(np.uint8), np.ones((k, k), np.uint8)) > 0
+    strokes = (cv2.cvtColor(pose, cv2.COLOR_BGR2GRAY) > 10).astype(np.uint8)
+    n, labels = cv2.connectedComponents(strokes, connectivity=8)
+    total = np.bincount(labels.ravel(), minlength=n)
+    inside = np.bincount(labels[near], minlength=n)
+    clip = inside >= min_inside * total
+    clip[0] = True      # not a skeleton: JPEG noise around the strokes
+    out = pose.copy()
+    out[~near & clip[labels]] = 0
+    return out
+
+
 def _blend_fill(base: np.ndarray, mask: np.ndarray, fill: np.ndarray) -> np.ndarray:
     """Soft-blend ``fill`` into ``base`` where ``mask`` (uint8 0-255) is set."""
     mf = mask.astype(np.float32) / 255.0
@@ -53,7 +78,18 @@ def compose_structhuman(frame: np.ndarray, pose: np.ndarray, human_mask: np.ndar
     return _paste_pose(out, pose)
 
 
-def check_mask_coverage(coverages, variant: str, min_coverage: float = 0.0):
+def pose_has_person(pose: np.ndarray, min_pixels: int = 50) -> bool:
+    """True if a DWPose rendering (skeleton on black) shows any skeleton.
+
+    Uses the same stroke threshold as ``_paste_pose``; ``min_pixels`` ignores
+    JPEG noise on the black canvas.
+    """
+    gray = cv2.cvtColor(pose, cv2.COLOR_BGR2GRAY) if pose.ndim == 3 else pose
+    return int((gray > 10).sum()) >= min_pixels
+
+
+def check_mask_coverage(coverages, variant: str, min_coverage: float = 0.0,
+                        no_person=None):
     """Validate per-frame human-mask coverage before compositing.
 
     ``coverages`` is a list of (frame_name, fraction-of-pixels-masked).
@@ -61,13 +97,20 @@ def check_mask_coverage(coverages, variant: str, min_coverage: float = 0.0):
     into the output background verbatim — that is a privacy leak, so we
     hard-fail. For StructAll the person region is already abstracted to
     depth, so we only warn.
+
+    ``no_person``: frame names in which an independent detector (DWPose) found
+    no person either. An empty mask there is correct, not a segmenter miss.
+    None = no second check was made.
     """
-    bad = [name for name, c in coverages if c <= min_coverage]
+    checked = no_person is not None
+    no_person = set(no_person or ())
+    bad = [name for name, c in coverages if c <= min_coverage and name not in no_person]
     if not bad:
         return
     msg = (
         f"{len(bad)}/{len(coverages)} frames have no human mask "
-        f"(e.g. {bad[:5]}). The segmenter found no person there."
+        f"(e.g. {bad[:5]}). The segmenter found no person there"
+        + (", but the pose detector did." if checked else ".")
     )
     if variant == "structhuman":
         raise MaskCoverageError(

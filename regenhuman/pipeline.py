@@ -21,7 +21,7 @@ from pathlib import Path
 
 import cv2
 
-from . import config, frames, overlay, pose, depth, segment, generate
+from . import carryover, config, frames, overlay, pose, depth, segment, generate
 
 
 def _count(d: Path, pattern: str) -> int:
@@ -58,6 +58,12 @@ def run(
     frame_overlap: int = config.FRAME_OVERLAP,
     depth_encoder: str = "vitl",
     resume: bool = False,
+    context_video: Path = None,
+    context_frames: int = config.FRAME_OVERLAP,
+    color_anchor_strength: float = config.COLOR_ANCHOR_STRENGTH,
+    context_blur: float = config.CONTEXT_BLUR_SIGMA,
+    context_source_bg: bool = config.CONTEXT_SOURCE_BG,
+    pose_clip: int = config.POSE_CLIP,
 ) -> Path:
     from PIL import Image
 
@@ -126,7 +132,24 @@ def run(
         coverages = segment.extract_masks(segmenter, d_frames, d_masks)
         with_person = sum(1 for _, c in coverages if c > 0)
         print(f"[4/7] masks: person found in {with_person}/{len(coverages)} frames ({segmenter})")
-    overlay.check_mask_coverage(coverages, variant)
+    # Second opinion on empty masks: a frame in which neither the segmenter nor
+    # DWPose finds a person is genuinely empty (nobody to anonymise), not a
+    # segmenter miss that would leak someone into the output.
+    no_person = []
+    for name, c in coverages:
+        if c > 0:
+            continue
+        pose_img = cv2.imread(str(d_pose / f"{name}.jpg"))
+        if pose_img is not None and not overlay.pose_has_person(pose_img):
+            no_person.append(name)
+    overlay.check_mask_coverage(coverages, variant, no_person=no_person)
+    empty_clip = len(no_person) == len(coverages)
+    if empty_clip:
+        print(f"[4/7] masks: no person in any of the {len(coverages)} frames "
+              "(segmenter and pose agree): nothing to anonymise, the source "
+              "frames are passed through")
+    elif no_person:
+        print(f"[4/7] masks: {len(no_person)} frame(s) without any person")
     timings["masks"] = time.time() - t0
 
     # ---- 5. overlay compositing -------------------------------------------
@@ -138,6 +161,9 @@ def run(
         mask_img = cv2.imread(str(d_masks / f"{stem}.png"), cv2.IMREAD_GRAYSCALE)
         if pose_img is None or mask_img is None:
             raise RuntimeError(f"Missing pose or mask for frame {stem}")
+        if pose_clip is not None:
+            margin = round(pose_clip * pose_img.shape[1] / 832)
+            pose_img = overlay.clip_pose(pose_img, mask_img, margin)
         if variant == "structall":
             depth_img = cv2.imread(str(d_depth / f"{stem}.jpg"))
             if depth_img is None:
@@ -178,13 +204,79 @@ def run(
     ref_img = overlay_frames[0]
     ref_img.save(work_dir / "ref.png")
     lora_path = Path(lora_path or config.default_lora_path(variant))
-    print(f"[7/7] generate: {len(overlay_frames)} frames, LoRA {lora_path.name}, "
-          f"{steps} steps, cfg {cfg_scale}, seed {seed}")
-    generate.generate_video(
-        overlay_frames, ref_img, prompt, lora_path, output_path,
-        wan_dir=wan_dir, num_inference_steps=steps, cfg_scale=cfg_scale,
-        seed=seed, chunk_size=chunk_size, frame_overlap=frame_overlap, fps=fps_out,
-    )
+    # Human masks at generation size, aligned with overlay_frames: used for the
+    # colour anchor and stored with the tail for the next segment.
+    gen_masks = carryover.load_masks(d_masks, len(overlay_frames), (width, height))
+    if len(gen_masks) != len(overlay_frames):
+        raise RuntimeError(f"{len(gen_masks)} masks for {len(overlay_frames)} frames in {d_masks}")
+
+    # Carry-over from the previous segment: its last generated frames become
+    # known frames in front of this clip (see chunked.generate). They are read
+    # from the lossless PNG tail and softened inside the human regions.
+    context, carry = None, {}
+    if context_video and context_frames > 0:
+        context, ctx_masks, source = carryover.load_tail(Path(context_video), context_frames, (width, height))
+        carry["context_source"] = source
+        if source != "png":
+            print(f"[7/7] WARNING: no PNG tail next to {context_video}; using its lossy "
+                  "decoded frames and skipping context softening")
+        elif context_blur > 0 and ctx_masks is not None:
+            context = carryover.soften(context, ctx_masks, context_blur)
+            carry["context_blur"] = context_blur
+        print(f"[7/7] context: last {len(context)} frames of {context_video} ({source})")
+
+    # Colour anchor: the first segment of a chain records the colour statistics
+    # of its human regions; later segments are pulled back to them, so drift
+    # cannot accumulate along the chain. The anchor travels with the tail.
+    anchor = carryover.read_anchor(Path(context_video)) if context else None
+    if context and anchor is None and color_anchor_strength > 0:
+        print("[7/7] WARNING: previous segment has no colour anchor; this segment starts a new one")
+
+    def postprocess(video):
+        nonlocal anchor
+        if anchor is not None and color_anchor_strength > 0:
+            video, info = carryover.match_colors(video, gen_masks, anchor, color_anchor_strength)
+            if info:
+                carry["color_correction"] = info
+                print(f"[7/7] colour anchor: scale {info['scale']}, shift {info['shift']} (LAB)")
+        elif anchor is None:
+            anchor = carryover.color_stats(video, gen_masks)
+        return video
+
+    if empty_clip:
+        # Nobody in the clip: the source frames are already anonymous. Written
+        # like a generated output (size, fps, encoder) so the batch can join
+        # them with the other segments, and with a tail + the chain's colour
+        # anchor so the next segment continues from them as usual.
+        from diffsynth.utils.data import save_video
+
+        print("[7/7] generate: skipped (no person in the clip)")
+        video = [
+            Image.open(p).convert("RGB").resize((width, height))
+            for p in sorted(d_frames.glob("*.jpg"))
+        ]
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        save_video(video, str(output_path), fps=fps_out, quality=9)
+        carry["skipped"] = "no person in the clip"
+    else:
+        print(f"[7/7] generate: {len(overlay_frames)} frames, LoRA {lora_path.name}, "
+              f"{steps} steps, cfg {cfg_scale}, seed {seed}")
+        video = generate.generate_video(
+            overlay_frames, ref_img, prompt, lora_path, output_path,
+            wan_dir=wan_dir, num_inference_steps=steps, cfg_scale=cfg_scale,
+            seed=seed, chunk_size=chunk_size, frame_overlap=frame_overlap, fps=fps_out,
+            context_frames=context, postprocess=postprocess,
+        )
+    if context_frames > 0:
+        tail, tail_masks = list(video)[-context_frames:], gen_masks[:len(video)][-context_frames:]
+        if context_source_bg and variant == "structhuman":
+            src_files = sorted(d_frames.glob("*.jpg"))[:len(video)][-context_frames:]
+            sources = [Image.open(p).convert("RGB").resize((width, height)) for p in src_files]
+            tail = carryover.restore_background(tail, sources, tail_masks)
+            carry["tail_background"] = "source"
+        carryover.save_tail(tail, tail_masks, carryover.tail_dir(output_path), context_frames)
+        if anchor is not None:
+            carryover.write_anchor(anchor, output_path)
     timings["generate"] = time.time() - t0
 
     # ---- provenance --------------------------------------------------------
@@ -199,6 +291,11 @@ def run(
             "width": width, "height": height, "num_frames": len(overlay_frames),
             "frame_stride": stride, "steps": steps, "cfg_scale": cfg_scale,
             "seed": seed, "fps_out": fps_out,
+            "context_video": str(context_video) if context else None,
+            "context_frames": len(context) if context else 0,
+            "color_anchor_strength": color_anchor_strength,
+            "pose_clip": pose_clip,
+            **carry,
         },
         "timings_sec": {k: round(v, 1) for k, v in timings.items()},
         "host": platform.node(),

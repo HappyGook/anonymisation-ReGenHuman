@@ -15,6 +15,12 @@ Output files are named <NNN>_<video-stem>.txt (NNN = 1-based line number in
 the manifest). With --name-by-stem they are named <video-stem>.txt instead;
 scripts/run_batch.sh uses this for its per-segment manifest, whose segment
 files are already named <NNN>_<video-stem>_s<KKK>.mp4.
+
+--chain-videos VIDEOS (run_batch.sh PROMPT_MODE=chained) keeps the segment
+prompts of a video consistent. VIDEOS lists the full source videos; each first
+gets one general prompt (<NNN>_<video-stem>_general.txt), and every segment is
+then described from its own clip + the general prompt + the prompt of the
+segment before. These prompts leave out clothing and identity details.
 """
 
 import argparse
@@ -24,9 +30,6 @@ import sys
 import tempfile
 import traceback
 from pathlib import Path
-
-import torch
-from transformers import AutoProcessor, Qwen3VLForConditionalGeneration
 
 MODEL_ID = "Qwen/Qwen3-VL-8B-Instruct"
 
@@ -48,6 +51,49 @@ cannot be established from the video. Write in present tense, as a direct
 visual scene prompt.
 
 Return only the prompt text. No title, commentary, markdown, or explanation."""
+
+
+PRIVACY_RULES = """The video will be anonymised: every person is replaced by a new one. So never
+describe clothing, accessories, hair, beards, glasses, age, or any other detail
+of a person's appearance. Refer to people only by position and posture, for
+example "the person seated at the front left"."""
+
+GENERAL_PROMPT = f"""You write prompts for synthetic video generation.
+
+You are given a full video. Write one general description of it that holds for
+the whole duration, in approximately 90-130 words, covering:
+- Environment, setting, background, main objects and furniture.
+- The people who are present most of the time: approximate number, and where
+  each main person sits or stands.
+- Camera viewpoint, framing, camera motion, lighting, and visual appearance.
+Leave out events that happen only briefly.
+
+{PRIVACY_RULES}
+
+Mention only what is clearly visible. Write in present tense. Return only the
+description. No title, commentary, markdown, or explanation."""
+
+SEGMENT_PROMPT = f"""You write prompts for synthetic video generation.
+
+You are given one short clip of a longer video, the GENERAL DESCRIPTION of the
+whole video and, except for the first clip, the PREVIOUS PROMPT written for the
+clip directly before this one. Write the prompt for this clip as a single
+paragraph of approximately 120-160 words:
+- Keep the setting, camera and lighting as in the GENERAL DESCRIPTION, and use
+  the same words for the same people and objects as the PREVIOUS PROMPT.
+- Update what the people do in this clip: movements, posture, entering, leaving.
+- The clip decides. Drop anything in the given texts that the clip contradicts,
+  and add a new person, animal or object only if it is clearly visible.
+
+{PRIVACY_RULES}
+
+The prompt must be complete on its own: do not mention the clip, the general
+description or the previous prompt. Write in present tense. Return only the
+prompt text. No title, commentary, markdown, or explanation."""
+
+GARMENTS = re.compile(
+    r"\b(jackets?|coats?|hoodies?|sweaters?|shirts?|scar(?:f|ves)|hats?|caps?|beanies?|"
+    r"jeans|trousers|dress(?:es)?|glasses|beards?|bearded|bald|hair(?:ed)?)\b", re.IGNORECASE)
 
 
 def log(msg: str) -> None:
@@ -111,18 +157,100 @@ def build_messages(video_path: Path, style_reference: str) -> list[dict]:
     ]
 
 
-@torch.inference_mode()
-def describe_video(model, processor, video_path: Path, style_reference: str,
-                   max_new_tokens: int) -> str:
-    messages = build_messages(video_path, style_reference)
+def general_messages(video_path: Path) -> list[dict]:
+    return [
+        {"role": "system", "content": [{"type": "text", "text": GENERAL_PROMPT}]},
+        {"role": "user", "content": [
+            {"type": "video", "video": str(video_path)},
+            {"type": "text", "text": "Write the general description of this video."},
+        ]},
+    ]
+
+
+def segment_messages(video_path: Path, general: str, previous: str) -> list[dict]:
+    parts = []
+    if general:
+        parts.append(f"GENERAL DESCRIPTION:\n{general}")
+    if previous:
+        parts.append(f"PREVIOUS PROMPT:\n{previous}")
+    parts.append("Write the prompt for this clip.")
+    return [
+        {"role": "system", "content": [{"type": "text", "text": SEGMENT_PROMPT}]},
+        {"role": "user", "content": [
+            {"type": "video", "video": str(video_path)},
+            {"type": "text", "text": "\n\n".join(parts)},
+        ]},
+    ]
+
+
+def video_id(segment: Path) -> str:
+    """<NNN>_<video-stem> of a segment file <NNN>_<video-stem>_s<KKK>.mp4."""
+    return re.sub(r"_s\d+$", "", segment.stem)
+
+
+def read_prompt(path: Path) -> str:
+    return path.read_text(encoding="utf-8").strip() if path.is_file() else ""
+
+
+def run_chained(segments: list[Path], videos: list[Path], out_dir: Path,
+                skip_existing: bool, describe) -> int:
+    """General prompt per video, then segment prompts in order; returns failures.
+
+    ``describe(video, make_messages)`` runs the model on one video file. After a
+    failed segment the next one continues from the last prompt that worked;
+    without a general prompt the segments still chain on each other.
+    """
+    sources = {f"{i:03d}_{v.stem}": v for i, v in enumerate(videos, start=1)}
+    failed = 0
+
+    def make(name: str, video: Path, make_messages) -> str:
+        nonlocal failed
+        out_file = out_dir / f"{name}.txt"
+        if skip_existing and read_prompt(out_file):
+            log(f"[{name}] exists, skipped")
+            return read_prompt(out_file)
+        log(f"[{name}] {video}")
+        try:
+            text = describe(video, make_messages)
+        except Exception:
+            failed += 1
+            out_file.unlink(missing_ok=True)
+            log(f"[{name}] FAILED")
+            traceback.print_exc()
+            return ""
+        out_file.write_text(text + "\n", encoding="utf-8")
+        found = sorted({m.lower() for m in GARMENTS.findall(text)})
+        if found:
+            log(f"[{name}] WARNING: possible appearance details: {', '.join(found)}")
+        log(f"[{name}] OK")
+        return text
+
+    current, general, previous = None, "", ""
+    for seg in segments:
+        vid = video_id(seg)
+        if vid != current:
+            current, previous = vid, ""
+            if vid not in sources:
+                raise ValueError(f"segment {seg.name} matches no video of --chain-videos")
+            general = make(f"{vid}_general", sources[vid], general_messages)
+        text = make(seg.stem, seg,
+                    lambda p, g=general, prev=previous: segment_messages(p, g, prev))
+        previous = text or previous
+    return failed
+
+
+def describe_video(model, processor, messages: list[dict], max_new_tokens: int) -> str:
+    import torch
+
     inputs = processor.apply_chat_template(
         messages, tokenize=True, add_generation_prompt=True,
         return_dict=True, return_tensors="pt",
     ).to(model.device)
     log(f"  input tokens: {inputs['input_ids'].shape[-1]}")
 
-    generated = model.generate(**inputs, max_new_tokens=max_new_tokens,
-                               do_sample=False)
+    with torch.inference_mode():
+        generated = model.generate(**inputs, max_new_tokens=max_new_tokens,
+                                   do_sample=False)
     trimmed = [out[len(inp):] for inp, out in zip(inputs["input_ids"], generated)]
     text = processor.batch_decode(
         trimmed, skip_special_tokens=True, clean_up_tokenization_spaces=False, backend="torchcodec"
@@ -153,7 +281,12 @@ def main() -> None:
                         "(stems in the manifest must be unique).")
     p.add_argument("--skip-existing", action="store_true",
                    help="Keep prompts whose output file already exists and is non-empty.")
+    p.add_argument("--chain-videos", type=Path, default=None, metavar="VIDEOS",
+                   help="Text file with the full source videos: write a general prompt per "
+                        "video and chain the segment prompts of --manifest (see above).")
     args = p.parse_args()
+    if args.chain_videos is not None and not args.name_by_stem:
+        p.error("--chain-videos needs --name-by-stem")
 
     style_reference = ""
     if args.style_reference is not None:
@@ -165,10 +298,39 @@ def main() -> None:
               args.manifest.read_text(encoding="utf-8").splitlines() if line.strip()]
     args.output_dir.mkdir(parents=True, exist_ok=True)
 
+    def out_file_for(index: int, video: Path) -> Path:
+        vid_id = video.stem if args.name_by_stem else f"{index:03d}_{video.stem}"
+        return args.output_dir / f"{vid_id}.txt"
+
+    # Don't spend minutes loading the model when every prompt already exists
+    if args.skip_existing:
+        missing = [v for i, v in enumerate(videos, start=1)
+                   if not (out_file_for(i, v).is_file() and out_file_for(i, v).stat().st_size > 0)]
+        if not missing:
+            log(f"All {len(videos)} prompts exist, nothing to generate")
+            return
+        log(f"{len(videos) - len(missing)} prompts exist, generating {len(missing)}")
+
+    from transformers import AutoProcessor, Qwen3VLForConditionalGeneration
+
     log(f"Loading {MODEL_ID} ...")
     model = Qwen3VLForConditionalGeneration.from_pretrained(
         MODEL_ID, dtype="auto", device_map={"": 0})
     processor = AutoProcessor.from_pretrained(MODEL_ID)
+
+    def describe(video: Path, make_messages) -> str:
+        with tempfile.TemporaryDirectory() as tmp:
+            small = Path(tmp) / "small.mp4"
+            shrink_video(video, small, args.max_fps, args.max_frames, args.short_side)
+            return describe_video(model, processor, make_messages(small),
+                                  args.max_new_tokens)
+
+    if args.chain_videos is not None:
+        sources = [Path(line.strip()) for line in
+                   args.chain_videos.read_text(encoding="utf-8").splitlines() if line.strip()]
+        failed = run_chained(videos, sources, args.output_dir, args.skip_existing, describe)
+        log(f"Done: {failed} failed")
+        sys.exit(1 if failed else 0)
 
     failed = 0
     for index, video in enumerate(videos, start=1):
@@ -179,12 +341,7 @@ def main() -> None:
             continue
         log(f"[{vid_id}] {video}")
         try:
-            with tempfile.TemporaryDirectory() as tmp:
-                small = Path(tmp) / "small.mp4"
-                shrink_video(video, small, args.max_fps, args.max_frames,
-                             args.short_side)
-                prompt = describe_video(model, processor, small,
-                                        style_reference, args.max_new_tokens)
+            prompt = describe(video, lambda p: build_messages(p, style_reference))
             out_file.write_text(prompt + "\n", encoding="utf-8")
             log(f"[{vid_id}] OK")
         except Exception:

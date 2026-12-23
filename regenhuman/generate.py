@@ -10,7 +10,7 @@ from the conditioning frames.
 import gc
 import os
 from pathlib import Path
-from typing import List
+from typing import Callable, List, Optional
 
 from . import chunked, config
 
@@ -43,6 +43,58 @@ def _find_local(root: Path, candidates, directory: bool = False):
         f"DIFFSYNTH_SKIP_DOWNLOAD=true but no local model file found (tried: {tried}). "
         "Run once with DIFFSYNTH_SKIP_DOWNLOAD=false to download the weights."
     )
+
+
+def _install_vace_mask_fix(pipe):
+    """Make VACE's temporal mask match the frames each latent encodes.
+
+    DiffSynth (a6884f6) shrinks the per-frame VACE mask to latent resolution
+    with ``interpolate(..., mode='nearest-exact')``, so latent ``j`` takes the
+    mask of frame ~``4j + 1``, the first frame of the NEXT latent group (for 49
+    frames: 1, 5, 9, ...), while the Wan VAE packs frame 0 into latent 0 and
+    frames ``4j-3 .. 4j`` into latent ``j``. With frames carried over as known
+    (mask 0), the last carried latent was therefore flagged "generate" with a
+    flat gray control (StructHuman's "person here" signal): for 5 carried
+    frames only frame 0 was actually treated as known.
+
+    The replacement unit keeps DiffSynth's encoding and only rebuilds the mask
+    channels: latent 0 takes frame 0, latent ``j`` the max over its four frames
+    (a latent counts as known only if all its frames are). Without a mask
+    (single segments, no carry-over) nothing changes.
+    """
+    import torch
+    from einops import rearrange
+    from diffsynth.pipelines.wan_video import WanVideoUnit_VACE
+
+    class AlignedMaskVACE(WanVideoUnit_VACE):
+        def process(self, pipe, **kw):
+            out = super().process(pipe, **kw)
+            mask = kw.get("vace_video_mask")
+            ctx = out.get("vace_context")
+            if mask is None or ctx is None:
+                return out
+            m = pipe.preprocess_video(mask, min_value=0, max_value=1)
+            m = rearrange(m[0, 0], "T (H P) (W Q) -> 1 (P Q) T H W", P=8, Q=8)
+            t = m.shape[2]
+            groups = [m[:, :, :1]] + [
+                m[:, :, 4 * j - 3:min(4 * j + 1, t)].amax(dim=2, keepdim=True)
+                for j in range(1, (t + 3) // 4)
+            ]
+            m = torch.cat(groups, dim=2)
+            n_lat, n_ch = m.shape[2], m.shape[1]
+            # vace_context = [inactive | reactive | mask] on channels and
+            # [reference latents | video latents] in time; the mask channels
+            # of the reference latents stay zero.
+            ctx[:, -n_ch:, -n_lat:] = m.to(dtype=ctx.dtype, device=ctx.device)
+            return out
+
+    replaced = 0
+    for i, unit in enumerate(pipe.units):
+        if type(unit) is WanVideoUnit_VACE:
+            pipe.units[i] = AlignedMaskVACE()
+            replaced += 1
+    if replaced != 1:
+        raise RuntimeError(f"expected one WanVideoUnit_VACE in the pipeline, found {replaced}")
 
 
 def load_pipeline(lora_path: Path, wan_dir: Path = None):
@@ -100,6 +152,7 @@ def load_pipeline(lora_path: Path, wan_dir: Path = None):
     if not lora_path.exists():
         raise FileNotFoundError(f"LoRA checkpoint not found: {lora_path}")
     pipe.load_lora(pipe.vace, str(lora_path), alpha=config.LORA_ALPHA)
+    _install_vace_mask_fix(pipe)
     return pipe
 
 
@@ -116,8 +169,14 @@ def generate_video(
     chunk_size: int = config.CHUNK_SIZE,
     frame_overlap: int = config.FRAME_OVERLAP,
     fps: float = config.OUTPUT_FPS,
-) -> Path:
-    """Generate the anonymized video and save it to ``output_path``."""
+    context_frames: List = None,
+    postprocess: Optional[Callable[[List], List]] = None,
+) -> List:
+    """Generate the anonymized video, save it to ``output_path`` and return its frames.
+
+    ``context_frames``: generated frames preceding this clip (see chunked.generate).
+    ``postprocess``: applied to the generated frames before they are saved.
+    """
     import torch
     from diffsynth.utils.data import save_video
 
@@ -134,15 +193,20 @@ def generate_video(
         frame_overlap=frame_overlap,
         num_inference_steps=num_inference_steps,
         cfg_scale=cfg_scale,
+        context_frames=context_frames,
     )
     if len(video) > len(overlay_frames):
         video = video[: len(overlay_frames)]
+    del pipe
+    gc.collect()
+    torch.cuda.empty_cache()
+
+    if postprocess is not None:
+        video = postprocess(list(video))
 
     output_path = Path(output_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    save_video(video, str(output_path), fps=fps, quality=5)
-
-    del pipe, video
-    gc.collect()
-    torch.cuda.empty_cache()
-    return output_path
+    # quality 9 (DiffSynth's default): the joined batch output is built from
+    # these files, so keep compression artefacts out of them.
+    save_video(video, str(output_path), fps=fps, quality=9)
+    return list(video)

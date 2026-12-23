@@ -3,25 +3,46 @@
 # Batch anonymisation with one prompt per <=49-frame segment.
 #
 #   1. sample   COUNT videos from INPUT_DIR            (scripts/sample_videos.py)
-#   2. split    each video into segments that give at most SEGMENT_FRAMES
-#               frames after sub-sampling, i.e. SEGMENT_FRAMES * stride source
-#               frames each; the shorter tail is kept   (scripts/split_clips.py)
-#   3. prompt   one Qwen3-VL caption per segment, model loaded once
-#                                                       (scripts/generate_prompt.py)
-#   4. anonymise each segment as one clip with its own prompt; segments fit in
-#               one Wan window, so demo.py does no further chunking (demo.py)
+#   2. split    each video into segments that give at most
+#               SEGMENT_FRAMES - CONTEXT_FRAMES frames after sub-sampling; the
+#               shorter tail is kept                    (scripts/split_clips.py)
+#   3. prompt   one general Qwen3-VL prompt per video, then one per segment
+#               from the segment clip + general prompt + previous segment's
+#               prompt; model loaded once               (scripts/generate_prompt.py)
+#   4. anonymise each segment as one clip with its own prompt, preceded by
+#               the last CONTEXT_FRAMES generated frames of the segment before
+#               (known frames, VACE mask 0); context + segment fit in one Wan
+#               window, so demo.py does no further chunking (demo.py)
 #   5. join     segment outputs (and conditioning videos) back into one video
 #               per input with ffmpeg concat, then optionally interpolate
 #
-# Segments are generated independently (no temporal carry-over), so the
-# person's appearance can change at segment boundaries.
+# The carried-over frames tie each segment to the one before, so people keep
+# their appearance and motion across segment boundaries. Segments are
+# therefore generated strictly in order. CONTEXT_FRAMES=0 restores fully
+# independent segments.
+#
+# RESUME note: segments already split by a run with another CONTEXT_FRAMES
+# keep their length; with too long segments demo.py stops with a window error.
+# Resume such a batch with the CONTEXT_FRAMES it was split with.
 #
 # Usage:
 #   bash scripts/run_batch.sh INPUT_DIR COUNT [OUTPUT_DIR]
 #
 # Environment (defaults in brackets):
 #   VARIANT [structhuman]  SEED [random]  GEN_FPS [24]  STEPS [demo.py default]
-#   SEGMENT_FRAMES [49]  sampled frames per segment; keep <= 49 (the chunk size)
+#   SEGMENT_FRAMES [49]  generation window (carried-over + new frames); keep <= 49
+#   CONTEXT_FRAMES [5]   frames carried over from the previous segment (0 = off;
+#                        1 + 4k keeps them aligned with Wan's latent frames)
+#   COLOR_ANCHOR [1.0]   pull later segments' human regions back to the first
+#                        segment's colours (0 = off)
+#   CONTEXT_BLUR [1.0]   Gaussian sigma on carried frames' human regions (0 = off)
+#   CONTEXT_RESET [3]    start a fresh chain (no carried frames) every N segments,
+#                        so artefacts cannot compound beyond N segments (0 = never)
+#   CONTEXT_SOURCE_BG [1]  real background pixels in the carried frames (0 = off)
+#   POSE_CLIP [4]         cut skeleton strokes more than N px outside the human
+#                        mask ("off" = keep all)
+#   PROMPT_MODE [chained]  chained = general + previous prompt, no clothing or
+#                        identity details; independent = one caption per segment
 #   INTERPOLATE [0]  KEEP_WORK [1]  RESUME [0]  LORA  PYTHON [python]
 #
 # Output layout (ID = <NNN>_<video-stem>, SEG = <ID>_s<KKK>):
@@ -29,6 +50,7 @@
 #   segments.txt            all segment files, one per line (prompt manifest)
 #   segments/SEG.mp4        source segments
 #   prompts/SEG.txt         per-segment prompt
+#   prompts/ID_general.txt  general prompt of the video (PROMPT_MODE=chained)
 #   work/ID/sKKK/           demo.py work dir of one segment (output.mp4,
 #                           conditioning.mp4, frames, masks, meta.json, ...)
 #   raw/ID.mp4              joined generated video
@@ -61,6 +83,29 @@ STEPS="${STEPS:-}"
 # Sampled frames per segment; each segment gets its own prompt. Keep <= 49 so
 # demo.py generates it in a single window (no chunking inside a segment).
 SEGMENT_FRAMES="${SEGMENT_FRAMES:-49}"
+# Generated frames of the previous segment carried into the next one as known
+# frames. New frames per segment = SEGMENT_FRAMES - CONTEXT_FRAMES.
+CONTEXT_FRAMES="${CONTEXT_FRAMES:-5}"
+# Counter-measures against artefacts compounding along the chain
+# (regenhuman/carryover.py); demo.py defaults when unset.
+COLOR_ANCHOR="${COLOR_ANCHOR:-}"
+CONTEXT_BLUR="${CONTEXT_BLUR:-}"
+# Every CONTEXT_RESET-th segment starts without carried frames (and a new
+# colour anchor): each segment regenerates the human regions from the previous
+# segment's output, so whatever goes wrong there is amplified pass after pass.
+CONTEXT_RESET="${CONTEXT_RESET:-3}"
+CONTEXT_SOURCE_BG="${CONTEXT_SOURCE_BG:-1}"
+POSE_CLIP="${POSE_CLIP:-4}"
+PROMPT_MODE="${PROMPT_MODE:-chained}"
+if [[ "$PROMPT_MODE" != "chained" && "$PROMPT_MODE" != "independent" ]]; then
+    echo "PROMPT_MODE must be chained or independent" >&2
+    exit 1
+fi
+SPLIT_FRAMES=$((SEGMENT_FRAMES - CONTEXT_FRAMES))
+if (( CONTEXT_FRAMES < 0 || SPLIT_FRAMES < 1 )); then
+    echo "CONTEXT_FRAMES must be in [0, SEGMENT_FRAMES)" >&2
+    exit 1
+fi
 # Set INTERPOLATE=0 to skip the ffmpeg interpolation step
 INTERPOLATE="${INTERPOLATE:-0}"
 
@@ -109,8 +154,15 @@ probe_video() {
 
     total="$(ffprobe -v error -select_streams v:0 -count_packets \
         -show_entries stream=nb_read_packets -of csv=p=0 "$video")"
+    # avg_frame_rate (frames / duration), not r_frame_rate: camera recordings
+    # with variable frame rate report a doubled r_frame_rate (48 for 24 fps),
+    # which would double the stride and speed the output up
     rate="$(ffprobe -v error -select_streams v:0 \
-        -show_entries stream=r_frame_rate -of csv=p=0 "$video")"
+        -show_entries stream=avg_frame_rate -of csv=p=0 "$video")"
+    if [[ -z "$rate" || "$rate" == "0/0" ]]; then
+        rate="$(ffprobe -v error -select_streams v:0 \
+            -show_entries stream=r_frame_rate -of csv=p=0 "$video")"
+    fi
 
     fps="$(awk -F/ -v r="$rate" 'BEGIN{split(r,a,"/"); print (a[2]>0 ? a[1]/a[2] : a[1])}')"
 
@@ -174,7 +226,7 @@ cat "$MANIFEST"
 # --------------------------------------------------
 
 echo
-echo "Splitting videos into segments of <= $SEGMENT_FRAMES generated frames ..."
+echo "Splitting videos into segments of <= $SPLIT_FRAMES generated frames (+ $CONTEXT_FRAMES carried over) ..."
 
 : > "$SEG_MANIFEST"
 INDEX=0
@@ -196,7 +248,7 @@ while IFS= read -r -u 3 VIDEO || [[ -n "$VIDEO" ]]; do
         --input "$VIDEO" \
         --out_dir "$OUTPUT_DIR/segments" \
         --stride "$(gen_stride "$SRC_FPS")" \
-        --num_frames "$SEGMENT_FRAMES" \
+        --num_frames "$SPLIT_FRAMES" \
         --keep_tail \
         --name "$ID" </dev/null; then
         echo "WARNING: splitting failed for $VIDEO"
@@ -222,8 +274,12 @@ PROMPT_ARGS=(
     --manifest "$SEG_MANIFEST"
     --name-by-stem
     --output-dir "$OUTPUT_DIR/prompts"
-    --style-reference assets/examples/sample_caption.txt
 )
+if [[ "$PROMPT_MODE" == "chained" ]]; then
+    PROMPT_ARGS+=(--chain-videos "$MANIFEST")
+else
+    PROMPT_ARGS+=(--style-reference assets/examples/sample_caption.txt)
+fi
 if [[ "$RESUME" == "1" ]]; then
     PROMPT_ARGS+=(--skip-existing)
 fi
@@ -280,7 +336,7 @@ while IFS= read -r -u 3 VIDEO || [[ -n "$VIDEO" ]]; do
     done < <(find "$OUTPUT_DIR/segments" -name "${ID}_s*.mp4" | sort)
 
     echo "Source: $TOTAL_FRAMES frames @ ${SRC_FPS} fps"
-    echo "Using : stride=$STRIDE, ${#SEGMENTS[@]} segment(s) of <= $SEGMENT_FRAMES frames, fps_out=$FPS_OUT"
+    echo "Using : stride=$STRIDE, ${#SEGMENTS[@]} segment(s) of <= $SPLIT_FRAMES frames (+ $CONTEXT_FRAMES carried over), fps_out=$FPS_OUT"
 
     if (( ${#SEGMENTS[@]} == 0 )); then
         echo "ERROR: no segments for $VIDEO (splitting failed)"
@@ -299,7 +355,14 @@ while IFS= read -r -u 3 VIDEO || [[ -n "$VIDEO" ]]; do
     SEG_CONDS=()
     SEG_FAILED=0
     PREV_PROMPT_FILE=""
+    PREV_OUT=""         # generated output of the previous segment (carry-over)
+    CHAIN_REGEN=0       # a segment was regenerated: later ones must follow
+    SEG_IDX=-1
     for SEG in "${SEGMENTS[@]}"; do
+        SEG_IDX=$((SEG_IDX + 1))
+        if (( CONTEXT_RESET > 0 && SEG_IDX > 0 && SEG_IDX % CONTEXT_RESET == 0 )); then
+            PREV_OUT=""     # chain reset: this segment starts from scratch
+        fi
         SEG_STEM="$(basename "$SEG" .mp4)"
         SEG_KEY="${SEG_STEM##*_}"                       # sKKK
         SEG_WORK="$WORK_DIR/$SEG_KEY"
@@ -323,8 +386,10 @@ while IFS= read -r -u 3 VIDEO || [[ -n "$VIDEO" ]]; do
         echo "Prompt:"
         cat "$PROMPT_FILE"
 
-        # RESUME=1: a segment whose output already exists is not regenerated
-        if [[ "$RESUME" == "1" && -s "$SEG_OUT" && -s "$SEG_WORK/conditioning.mp4" ]]; then
+        # RESUME=1: a segment whose output already exists is not regenerated,
+        # unless a segment before it was (its carried-over frames changed)
+        if [[ "$RESUME" == "1" && "$CHAIN_REGEN" == "0" \
+              && -s "$SEG_OUT" && -s "$SEG_WORK/conditioning.mp4" ]]; then
             echo "Reusing existing $SEG_OUT"
         else
             DEMO_ARGS=(
@@ -344,6 +409,25 @@ while IFS= read -r -u 3 VIDEO || [[ -n "$VIDEO" ]]; do
             if [[ "$RESUME" == "1" ]]; then
                 DEMO_ARGS+=(--resume)
             fi
+            # --context_frames also for the first segment: it sets how many
+            # final frames are kept as the lossless tail the next one reads
+            DEMO_ARGS+=(--context_frames "$CONTEXT_FRAMES")
+            if [[ -n "$PREV_OUT" && "$CONTEXT_FRAMES" -gt 0 ]]; then
+                DEMO_ARGS+=(--context_video "$PREV_OUT")
+            fi
+            if [[ -n "$COLOR_ANCHOR" ]]; then
+                DEMO_ARGS+=(--color_anchor_strength "$COLOR_ANCHOR")
+            fi
+            if [[ -n "$CONTEXT_BLUR" ]]; then
+                DEMO_ARGS+=(--context_blur "$CONTEXT_BLUR")
+            fi
+            if [[ "$CONTEXT_SOURCE_BG" == "1" ]]; then
+                DEMO_ARGS+=(--context_source_bg)
+            fi
+            if [[ "$POSE_CLIP" != "off" ]]; then
+                DEMO_ARGS+=(--pose_clip "$POSE_CLIP")
+            fi
+            CHAIN_REGEN=1
 
             if ! "$PYTHON" demo.py "${DEMO_ARGS[@]}" >> "$LOG_FILE" 2>&1 </dev/null; then
                 echo "ERROR: ReGenHuman failed for $SEG"
@@ -358,6 +442,7 @@ while IFS= read -r -u 3 VIDEO || [[ -n "$VIDEO" ]]; do
         fi
         SEG_OUTS+=("$SEG_OUT")
         SEG_CONDS+=("$SEG_WORK/conditioning.mp4")
+        PREV_OUT="$SEG_OUT"
 
         if [[ "$KEEP_WORK" != "1" ]]; then
             rm -rf "$SEG_WORK/frames" "$SEG_WORK/pose" "$SEG_WORK/depth" "$SEG_WORK/overlay"

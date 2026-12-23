@@ -81,6 +81,24 @@ def main():
     ap.add_argument("--wan_dir", default=None,
                     help="Pre-downloaded Wan2.1-VACE-1.3B dir (skips auto-download)")
     ap.add_argument("--resume", action="store_true", help="Reuse existing stage outputs")
+    ap.add_argument("--context_video", default=None,
+                    help="Generated video that directly precedes --input (previous segment): "
+                         "its last --context_frames frames are carried over as known frames")
+    ap.add_argument("--context_frames", type=int, default=config.FRAME_OVERLAP,
+                    help="Frames carried over from --context_video (frames + --num_frames <= --chunk_size); "
+                         "also how many final frames are kept as a lossless tail for the next segment")
+    ap.add_argument("--color_anchor_strength", type=float, default=config.COLOR_ANCHOR_STRENGTH,
+                    help="Pull the human regions of a carried-over segment back to the first "
+                         "segment's colours (0 = off, 1 = full match)")
+    ap.add_argument("--context_blur", type=float, default=config.CONTEXT_BLUR_SIGMA,
+                    help="Gaussian sigma (px) applied to the human regions of carried-over "
+                         "frames, so pixel artefacts are not copied forward (0 = off)")
+    ap.add_argument("--context_source_bg", action="store_true",
+                    help="structhuman: save this clip's tail with the real background pixels "
+                         "outside the enlarged human masks")
+    ap.add_argument("--pose_clip", type=int, default=config.POSE_CLIP,
+                    help="Cut skeleton strokes more than this many px (at 832 px width) outside "
+                         "the human mask (default: keep all)")
     args = ap.parse_args()
 
     if not args.prompt and not args.auto_caption:
@@ -116,6 +134,12 @@ def main():
         frame_overlap=args.frame_overlap,
         depth_encoder=args.depth_encoder,
         resume=args.resume,
+        context_video=args.context_video,
+        context_frames=args.context_frames,
+        color_anchor_strength=args.color_anchor_strength,
+        context_blur=args.context_blur,
+        context_source_bg=args.context_source_bg,
+        pose_clip=args.pose_clip,
     )
 
 

@@ -26,6 +26,17 @@ SEED = 1
 CHUNK_SIZE = 49          # for videos longer than NUM_FRAMES
 FRAME_OVERLAP = 5
 
+# ---------------------------------------------------------------- carry-over
+# Between segments of a split video (demo.py --context_video), see
+# regenhuman/carryover.py. 0 disables either.
+COLOR_ANCHOR_STRENGTH = 1.0   # pull human regions back to the first segment's colours
+CONTEXT_BLUR_SIGMA = 1.0      # Gaussian sigma (px) on carried frames' human regions
+CONTEXT_SOURCE_BG = False     # real background pixels in the carried frames
+
+# Conditioning: cut skeleton strokes further than this from the human mask (px at
+# 832 px width; None = keep all strokes, as in the LoRA training data).
+POSE_CLIP = None
+
 # Standard Wan negative prompt (from the Wan2.1 reference inference code).
 NEGATIVE_PROMPT = (
     "色调艳丽，过曝，静态，细节模糊不清，字幕，风格，作品，画作，画面，静止，整体发灰，最差质量，"

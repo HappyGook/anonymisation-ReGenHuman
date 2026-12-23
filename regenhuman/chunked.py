@@ -174,8 +174,38 @@ def generate(
     enable_chunked: bool = True,
     num_inference_steps: int = 50,
     cfg_scale: float = 5.0,
+    context_frames: Optional[List] = None,
 ):
-    """Single entry point: route between single-shot and chunked generation."""
+    """Single entry point: route between single-shot and chunked generation.
+
+    ``context_frames`` (optional) are already-generated frames that directly
+    precede ``control_frames`` in time, e.g. the tail of the previous segment
+    of a split video. They are prepended as known RGB (inactive, mask 0) —
+    the same carry-over ``generate_chunked`` uses between its chunks — so the
+    clip continues the people's appearance and motion instead of starting
+    from scratch, and are dropped from the returned frames.
+    """
+    if context_frames:
+        k = len(context_frames)
+        if k + len(control_frames) > chunk_size:
+            raise ValueError(
+                f"{k} context frames + {len(control_frames)} frames exceed the "
+                f"{chunk_size}-frame window; use shorter segments"
+            )
+        size = control_frames[0].size
+        video = generate_segment(
+            pipe=pipe,
+            control_frames=list(context_frames) + list(control_frames),
+            ref_img=ref_img,
+            prompt=prompt,
+            negative_prompt=negative_prompt,
+            seed=seed,
+            num_inference_steps=num_inference_steps,
+            cfg_scale=cfg_scale,
+            mask_frames=[_solid_frame(size, 0)] * k
+            + [_solid_frame(size, 255)] * len(control_frames),
+        )
+        return video[k:]
     if enable_chunked and len(control_frames) > chunk_size:
         return generate_chunked(
             pipe=pipe,

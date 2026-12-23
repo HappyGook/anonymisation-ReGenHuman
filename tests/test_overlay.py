@@ -69,3 +69,39 @@ def test_leak_guard_warns_but_passes_structall():
 def test_leak_guard_passes_with_full_coverage():
     coverages = [("000001", 0.2), ("000002", 0.3)]
     check_mask_coverage(coverages, "structhuman")
+
+
+def test_leak_guard_accepts_frames_without_any_person():
+    """Empty masks are fine where the pose detector saw nobody either."""
+    coverages = [("000001", 0.2), ("000002", 0.0), ("000003", 0.0)]
+    check_mask_coverage(coverages, "structhuman", no_person=["000002", "000003"])
+
+
+def test_leak_guard_still_fails_when_pose_sees_a_person():
+    coverages = [("000001", 0.0), ("000002", 0.0)]
+    with pytest.raises(MaskCoverageError):
+        check_mask_coverage(coverages, "structhuman", no_person=["000001"])
+
+
+def test_pose_has_person():
+    from regenhuman.overlay import pose_has_person
+
+    _, _, pose, _ = _fixtures()
+    assert pose_has_person(pose)
+    blank = np.zeros_like(pose)
+    blank[0, :5] = 40  # a few noisy pixels, not a skeleton
+    assert not pose_has_person(blank)
+
+
+def test_clip_pose_cuts_strokes_outside_mask():
+    from regenhuman.overlay import clip_pose
+
+    mask = np.zeros((H, W), np.uint8)
+    mask[20:50, 30:70] = 255
+    pose = np.zeros((H, W, 3), np.uint8)
+    pose[30:32, 40:90] = (0, 0, 255)   # limb leaving the mask to the right
+    pose[5:7, 5:20] = (0, 255, 0)      # separate skeleton, no mask: maybe a missed person
+    out = clip_pose(pose, mask, margin=4)
+    assert np.array_equal(out[30:32, 40:74], pose[30:32, 40:74])
+    assert not out[30:32, 74:].any()
+    assert np.array_equal(out[5:7, 5:20], pose[5:7, 5:20])
