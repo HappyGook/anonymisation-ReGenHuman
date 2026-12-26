@@ -86,7 +86,7 @@ conditioning video, `meta.json` provenance) are automatically saved in
   each segment's human regions are pulled back to the first segment's colours
   (`COLOR_ANCHOR`); see `regenhuman/carryover.py`. Every third segment starts a
   fresh chain (`CONTEXT_RESET`), and the segment prompts share one general prompt
-  per video and build on each other (`PROMPT_MODE=chained`). Options and output layout
+  per video plus the action of each segment (`PROMPT_MODE=shared`). Options and output layout
   are documented in the script header.
 - **Privacy guard**: if the segmenter finds no person in some frames,
   StructHuman refuses to proceed (the original person would leak into the

@@ -52,8 +52,9 @@ def generate_segment(
         pad = gen_n - original_n
         ctrl = ctrl + [ctrl[-1]] * pad
         if mask is not None:
-            # Padded tail is trimmed away; mark it reactive (white) for safety.
-            mask = mask + [_solid_frame(ctrl[0].size, 255)] * pad
+            # The padding repeats the last frame, so it is known or generated
+            # like that frame: known end frames then fill the whole last latent.
+            mask = mask + [mask[-1]] * pad
 
     kwargs = dict(
         prompt=prompt,
@@ -175,6 +176,7 @@ def generate(
     num_inference_steps: int = 50,
     cfg_scale: float = 5.0,
     context_frames: Optional[List] = None,
+    end_frames: Optional[List] = None,
 ):
     """Single entry point: route between single-shot and chunked generation.
 
@@ -184,8 +186,14 @@ def generate(
     the same carry-over ``generate_chunked`` uses between its chunks — so the
     clip continues the people's appearance and motion instead of starting
     from scratch, and are dropped from the returned frames.
+
+    ``end_frames`` (optional, 4 frames) are already-generated versions of the
+    LAST frames of ``control_frames``: the clip has to arrive at them. They
+    replace those control frames as known RGB. Only whole latents count as
+    known, so exactly the last latent (4 frames including the padding) is used.
     """
-    if context_frames:
+    if context_frames or end_frames:
+        context_frames = list(context_frames or [])
         k = len(context_frames)
         if k + len(control_frames) > chunk_size:
             raise ValueError(
@@ -193,17 +201,26 @@ def generate(
                 f"{chunk_size}-frame window; use shorter segments"
             )
         size = control_frames[0].size
+        ctrl = context_frames + list(control_frames)
+        mask = [_solid_frame(size, 0)] * k + [_solid_frame(size, 255)] * len(control_frames)
+        if end_frames:
+            if len(end_frames) != 4:
+                raise ValueError(f"end_frames must be 4 frames, got {len(end_frames)}")
+            n_end = 4 - (1 - len(ctrl)) % 4     # the rest of the last latent is padding
+            if len(control_frames) <= 4:
+                raise ValueError("clip too short for end_frames")
+            ctrl[-n_end:] = end_frames[-n_end:]
+            mask[-n_end:] = [_solid_frame(size, 0)] * n_end
         video = generate_segment(
             pipe=pipe,
-            control_frames=list(context_frames) + list(control_frames),
+            control_frames=ctrl,
             ref_img=ref_img,
             prompt=prompt,
             negative_prompt=negative_prompt,
             seed=seed,
             num_inference_steps=num_inference_steps,
             cfg_scale=cfg_scale,
-            mask_frames=[_solid_frame(size, 0)] * k
-            + [_solid_frame(size, 255)] * len(control_frames),
+            mask_frames=mask,
         )
         return video[k:]
     if enable_chunked and len(control_frames) > chunk_size:

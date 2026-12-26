@@ -93,6 +93,9 @@ def main():
     ap.add_argument("--context_blur", type=float, default=config.CONTEXT_BLUR_SIGMA,
                     help="Gaussian sigma (px) applied to the human regions of carried-over "
                          "frames, so pixel artefacts are not copied forward (0 = off)")
+    ap.add_argument("--end_context", default=None,
+                    help="Like --context_video, but its last 4 frames are the known LAST frames "
+                         "of this clip (needs the PNG tail, see scripts/prepare_anchor_tails.py)")
     ap.add_argument("--context_source_bg", action="store_true",
                     help="structhuman: save this clip's tail with the real background pixels "
                          "outside the enlarged human masks")
@@ -138,6 +141,7 @@ def main():
         context_frames=args.context_frames,
         color_anchor_strength=args.color_anchor_strength,
         context_blur=args.context_blur,
+        end_context=args.end_context,
         context_source_bg=args.context_source_bg,
         pose_clip=args.pose_clip,
     )

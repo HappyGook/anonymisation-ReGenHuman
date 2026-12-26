@@ -16,11 +16,11 @@ the manifest). With --name-by-stem they are named <video-stem>.txt instead;
 scripts/run_batch.sh uses this for its per-segment manifest, whose segment
 files are already named <NNN>_<video-stem>_s<KKK>.mp4.
 
---chain-videos VIDEOS (run_batch.sh PROMPT_MODE=chained) keeps the segment
+--general-videos VIDEOS (run_batch.sh PROMPT_MODE=shared) keeps the segment
 prompts of a video consistent. VIDEOS lists the full source videos; each first
-gets one general prompt (<NNN>_<video-stem>_general.txt), and every segment is
-then described from its own clip + the general prompt + the prompt of the
-segment before. These prompts leave out clothing and identity details.
+gets one general prompt (<NNN>_<video-stem>_general.txt). A segment prompt is that
+text word for word plus one or two sentences on the action in its own clip. These
+prompts leave out clothing and identity details.
 """
 
 import argparse
@@ -63,8 +63,9 @@ GENERAL_PROMPT = f"""You write prompts for synthetic video generation.
 You are given a full video. Write one general description of it that holds for
 the whole duration, in approximately 90-130 words, covering:
 - Environment, setting, background, main objects and furniture.
-- The people who are present most of the time: approximate number, and where
-  each main person sits or stands.
+- The people who are present most of the time: how many there are in total,
+  including those in the background, and where each main person sits or stands.
+  Mention each person once.
 - Camera viewpoint, framing, camera motion, lighting, and visual appearance.
 Leave out events that happen only briefly.
 
@@ -73,23 +74,18 @@ Leave out events that happen only briefly.
 Mention only what is clearly visible. Write in present tense. Return only the
 description. No title, commentary, markdown, or explanation."""
 
-SEGMENT_PROMPT = f"""You write prompts for synthetic video generation.
+ACTION_PROMPT = f"""You write prompts for synthetic video generation.
 
-You are given one short clip of a longer video, the GENERAL DESCRIPTION of the
-whole video and, except for the first clip, the PREVIOUS PROMPT written for the
-clip directly before this one. Write the prompt for this clip as a single
-paragraph of approximately 120-160 words:
-- Keep the setting, camera and lighting as in the GENERAL DESCRIPTION, and use
-  the same words for the same people and objects as the PREVIOUS PROMPT.
-- Update what the people do in this clip: movements, posture, entering, leaving.
-- The clip decides. Drop anything in the given texts that the clip contradicts,
-  and add a new person, animal or object only if it is clearly visible.
+You are given one short clip of a longer video and the GENERAL DESCRIPTION of the
+whole video. Your text is appended to the GENERAL DESCRIPTION. Write one or two
+short sentences, at most 45 words, on what the people do in this clip: visible
+movements, posture changes, entering or leaving. If hardly anyone moves, say that
+the people stay in place. Do not repeat the general description.
 
 {PRIVACY_RULES}
 
-The prompt must be complete on its own: do not mention the clip, the general
-description or the previous prompt. Write in present tense. Return only the
-prompt text. No title, commentary, markdown, or explanation."""
+Mention only what is clearly visible in the clip. Write in present tense. Return
+only the sentences."""
 
 GARMENTS = re.compile(
     r"\b(jackets?|coats?|hoodies?|sweaters?|shirts?|scar(?:f|ves)|hats?|caps?|beanies?|"
@@ -167,20 +163,21 @@ def general_messages(video_path: Path) -> list[dict]:
     ]
 
 
-def segment_messages(video_path: Path, general: str, previous: str) -> list[dict]:
-    parts = []
-    if general:
-        parts.append(f"GENERAL DESCRIPTION:\n{general}")
-    if previous:
-        parts.append(f"PREVIOUS PROMPT:\n{previous}")
-    parts.append("Write the prompt for this clip.")
+def action_messages(video_path: Path, general: str) -> list[dict]:
     return [
-        {"role": "system", "content": [{"type": "text", "text": SEGMENT_PROMPT}]},
+        {"role": "system", "content": [{"type": "text", "text": ACTION_PROMPT}]},
         {"role": "user", "content": [
             {"type": "video", "video": str(video_path)},
-            {"type": "text", "text": "\n\n".join(parts)},
+            {"type": "text", "text": f"GENERAL DESCRIPTION:\n{general}\n\n"
+                                     "Write the one or two sentences for this clip."},
         ]},
     ]
+
+
+def join_prompt(general: str, action: str) -> str:
+    """General prompt verbatim + at most two sentences of ``action``."""
+    sentences = re.split(r"(?<=[.!?])\s+", action.strip())
+    return f"{general} {' '.join(sentences[:2])}"
 
 
 def video_id(segment: Path) -> str:
@@ -192,18 +189,17 @@ def read_prompt(path: Path) -> str:
     return path.read_text(encoding="utf-8").strip() if path.is_file() else ""
 
 
-def run_chained(segments: list[Path], videos: list[Path], out_dir: Path,
-                skip_existing: bool, describe) -> int:
-    """General prompt per video, then segment prompts in order; returns failures.
+def run_shared(segments: list[Path], videos: list[Path], out_dir: Path,
+               skip_existing: bool, describe) -> int:
+    """General prompt per video, then general + action per segment; returns failures.
 
-    ``describe(video, make_messages)`` runs the model on one video file. After a
-    failed segment the next one continues from the last prompt that worked;
-    without a general prompt the segments still chain on each other.
+    ``describe(video, make_messages)`` runs the model on one video file. Without a
+    general prompt the segments of that video are skipped and count as failed.
     """
     sources = {f"{i:03d}_{v.stem}": v for i, v in enumerate(videos, start=1)}
     failed = 0
 
-    def make(name: str, video: Path, make_messages) -> str:
+    def make(name: str, video: Path, make_messages, general: str = "") -> str:
         nonlocal failed
         out_file = out_dir / f"{name}.txt"
         if skip_existing and read_prompt(out_file):
@@ -212,6 +208,8 @@ def run_chained(segments: list[Path], videos: list[Path], out_dir: Path,
         log(f"[{name}] {video}")
         try:
             text = describe(video, make_messages)
+            if general:
+                text = join_prompt(general, text)
         except Exception:
             failed += 1
             out_file.unlink(missing_ok=True)
@@ -225,17 +223,19 @@ def run_chained(segments: list[Path], videos: list[Path], out_dir: Path,
         log(f"[{name}] OK")
         return text
 
-    current, general, previous = None, "", ""
+    current, general = None, ""
     for seg in segments:
         vid = video_id(seg)
         if vid != current:
-            current, previous = vid, ""
+            current = vid
             if vid not in sources:
-                raise ValueError(f"segment {seg.name} matches no video of --chain-videos")
+                raise ValueError(f"segment {seg.name} matches no video of --general-videos")
             general = make(f"{vid}_general", sources[vid], general_messages)
-        text = make(seg.stem, seg,
-                    lambda p, g=general, prev=previous: segment_messages(p, g, prev))
-        previous = text or previous
+        if not general:
+            failed += 1
+            log(f"[{seg.stem}] FAILED: no general prompt")
+            continue
+        make(seg.stem, seg, lambda p, g=general: action_messages(p, g), general)
     return failed
 
 
@@ -281,12 +281,12 @@ def main() -> None:
                         "(stems in the manifest must be unique).")
     p.add_argument("--skip-existing", action="store_true",
                    help="Keep prompts whose output file already exists and is non-empty.")
-    p.add_argument("--chain-videos", type=Path, default=None, metavar="VIDEOS",
+    p.add_argument("--general-videos", type=Path, default=None, metavar="VIDEOS",
                    help="Text file with the full source videos: write a general prompt per "
-                        "video and chain the segment prompts of --manifest (see above).")
+                        "video and build the segment prompts of --manifest on it (see above).")
     args = p.parse_args()
-    if args.chain_videos is not None and not args.name_by_stem:
-        p.error("--chain-videos needs --name-by-stem")
+    if args.general_videos is not None and not args.name_by_stem:
+        p.error("--general-videos needs --name-by-stem")
 
     style_reference = ""
     if args.style_reference is not None:
@@ -325,10 +325,10 @@ def main() -> None:
             return describe_video(model, processor, make_messages(small),
                                   args.max_new_tokens)
 
-    if args.chain_videos is not None:
+    if args.general_videos is not None:
         sources = [Path(line.strip()) for line in
-                   args.chain_videos.read_text(encoding="utf-8").splitlines() if line.strip()]
-        failed = run_chained(videos, sources, args.output_dir, args.skip_existing, describe)
+                   args.general_videos.read_text(encoding="utf-8").splitlines() if line.strip()]
+        failed = run_shared(videos, sources, args.output_dir, args.skip_existing, describe)
         log(f"Done: {failed} failed")
         sys.exit(1 if failed else 0)
 

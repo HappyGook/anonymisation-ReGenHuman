@@ -62,6 +62,7 @@ def run(
     context_frames: int = config.FRAME_OVERLAP,
     color_anchor_strength: float = config.COLOR_ANCHOR_STRENGTH,
     context_blur: float = config.CONTEXT_BLUR_SIGMA,
+    end_context: Path = None,
     context_source_bg: bool = config.CONTEXT_SOURCE_BG,
     pose_clip: int = config.POSE_CLIP,
 ) -> Path:
@@ -225,6 +226,16 @@ def run(
             carry["context_blur"] = context_blur
         print(f"[7/7] context: last {len(context)} frames of {context_video} ({source})")
 
+    # Known end: the last 4 frames of this clip as another generation (the anchor
+    # pass) made them, so that this clip meets the segment that starts from them.
+    end = None
+    if end_context:
+        end, _, source = carryover.load_tail(Path(end_context), 4, (width, height))
+        if source != "png" or len(end) != 4:
+            raise RuntimeError(f"no PNG tail of 4 frames next to {end_context}")
+        carry["end_context"] = str(end_context)
+        print(f"[7/7] known end: last 4 frames of {end_context}")
+
     # Colour anchor: the first segment of a chain records the colour statistics
     # of its human regions; later segments are pulled back to them, so drift
     # cannot accumulate along the chain. The anchor travels with the tail.
@@ -265,7 +276,7 @@ def run(
             overlay_frames, ref_img, prompt, lora_path, output_path,
             wan_dir=wan_dir, num_inference_steps=steps, cfg_scale=cfg_scale,
             seed=seed, chunk_size=chunk_size, frame_overlap=frame_overlap, fps=fps_out,
-            context_frames=context, postprocess=postprocess,
+            context_frames=context, end_frames=end, postprocess=postprocess,
         )
     if context_frames > 0:
         tail, tail_masks = list(video)[-context_frames:], gen_masks[:len(video)][-context_frames:]

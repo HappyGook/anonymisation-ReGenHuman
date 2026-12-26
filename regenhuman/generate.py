@@ -170,11 +170,13 @@ def generate_video(
     frame_overlap: int = config.FRAME_OVERLAP,
     fps: float = config.OUTPUT_FPS,
     context_frames: List = None,
+    end_frames: List = None,
     postprocess: Optional[Callable[[List], List]] = None,
 ) -> List:
     """Generate the anonymized video, save it to ``output_path`` and return its frames.
 
-    ``context_frames``: generated frames preceding this clip (see chunked.generate).
+    ``context_frames``: generated frames preceding this clip, ``end_frames``:
+    known versions of its last 4 frames (see chunked.generate).
     ``postprocess``: applied to the generated frames before they are saved.
     """
     import torch
@@ -194,6 +196,7 @@ def generate_video(
         num_inference_steps=num_inference_steps,
         cfg_scale=cfg_scale,
         context_frames=context_frames,
+        end_frames=end_frames,
     )
     if len(video) > len(overlay_frames):
         video = video[: len(overlay_frames)]

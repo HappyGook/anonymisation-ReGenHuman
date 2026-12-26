@@ -1,6 +1,6 @@
 # Segmented generation: findings and experiments (December 2026)
 
-Status as of 2026-12-23. Covers the split-video batch setup
+Status as of 2026-12-26. Covers the split-video batch setup
 (`scripts/run_batch.sh`): videos split into segments of at most 49 generated
 frames, one Qwen3-VL prompt per segment, and segments chained by carrying the
 last `CONTEXT_FRAMES` generated frames into the next segment as known frames.
@@ -155,9 +155,9 @@ Further observations:
 - The colour anchor corrects a blue shift in almost every chained segment: it hides
   the drift, it does not stop it.
 
-### Experiment D: B + consistent prompts + cleaner conditioning (implemented, not run)
+### Experiment D: B + consistent prompts + cleaner conditioning (run, best so far)
 
-These are now the `run_batch.sh` defaults:
+Settings of the run (`PROMPT_MODE=chained` was replaced afterwards, see experiment E):
 
 | Setting | Change |
 |---|---|
@@ -186,6 +186,172 @@ fixed invented clothing in the general prompt.
 
 To reproduce the older behaviour: `CONTEXT_RESET=0 PROMPT_MODE=independent
 POSE_CLIP=off CONTEXT_SOURCE_BG=0`.
+
+### Experiment D results (2026-12-25)
+
+All 34 segments of video 001, same seed and metrics as above. Lower is better,
+except fine detail.
+
+| | B | D |
+|---|---|---|
+| Jump inside a chain, human pixels (source: 3.0) | 9.6 | **7.4** |
+| Jump at resets, human pixels | 27.2 | **22.0** |
+| Jump at resets, colour/layout only (blurred, sigma 10) | 16.8 | **12.1** |
+| Error on skeleton strokes outside the masks | 25.2 | **9.6** (surroundings: 8.4) |
+| Background error at chain position 1 / 2 / 3 | 6.0 / 7.7 / 8.4 | 5.9 / 7.3 / **7.7** |
+| Coarse texture far from skeleton, position 1 / 2 / 3 | 6.4 / 6.7 / 6.9 | 5.7 / 5.9 / **6.1** |
+| Fine detail in people, position 1 / 2 / 3 (A: 5.9 / 5.9 / 6.0) | 5.9 / 5.6 / 5.5 | 5.7 / 5.1 / 4.9 |
+
+Last frame before and first frame after three resets:
+
+![D at the resets](img/2026-12-artefacts/exp_d_resets.jpg)
+
+- The sticks are practically gone, and chains hold together better.
+- **The decline inside a chain is now mostly lost detail** (-14% over three
+  segments), not blobs. Suspects: `CONTEXT_BLUR=1` and the repeated VAE pass.
+- **Resets:** from s006 on, the large seated people keep roughly the same clothes,
+  but faces, headwear and details still change. The s002 and s003 prompts are
+  identical and that reset is still the largest (29): prompts alone cannot fix it.
+- **The chained prompts collapsed.** Only 29 of 34 are distinct, s002-s006 are
+  word-for-word the same, only 1 of 34 still names the train or its passengers, and
+  a carriage of more than 10 people became about 4. The previous prompt outweighed
+  the clip. The stable text probably helped consistency, the wrong content did not.
+
+### Experiment E: shared anchors for all resets (first tests successful)
+
+Resets are visible because each group of three invents its people independently.
+Generate the reset points together instead:
+
+1. **Anchor pass:** one 49-frame window holding frame 0 plus, for each of the 11
+   resets, the 4 source frames just before it (1 + 11 x 4 = 45 frames, matching Wan's
+   latent grouping). One generation, so the people can be shared across the video.
+2. **Groups:** the first segment of a group starts from its anchor as known frames;
+   the last segment of the group before also gets those 4 frames as its known end.
+   Both sides of a reset then meet in the same frames.
+
+Cost: one extra generation (about 35 min) per video of this length. Risk: the window
+jumps about 5 s between anchors and the LoRA was probably never trained on known
+frames. So first run **only the anchor pass** and check whether people stay the same.
+
+Implemented for the first tests; step 2 (groups tied to the anchors) is not:
+
+- `scripts/anchor_pass.py`: the anchor pass alone, on D's conditioning.
+- `PROMPT_MODE=shared`, new `run_batch.sh` default, replaces `chained`: the general
+  prompt word for word plus at most two sentences on the action in the clip.
+- `CONTEXT_BLUR=0` on s001-s002, starting from D's s000, with D's prompts.
+
+```bash
+bash scripts/run_exp_e_tests.sh runs/exp_D runs/exp_E    # about 1 h 50 min
+```
+
+Decide by:
+
+- `anchors/sheet.jpg`: are the seated people the same in all 12 pictures? If yes,
+  implement step 2.
+- `noblur/`: fine detail at chain positions 2 / 3 against D's 5.1 / 4.9 (averages over
+  all groups; compare with D's own s001 / s002), without new blobs.
+
+If the anchor pass fails: fine-tune the LoRA with random known frames (needs mask
+support in the training data and patch).
+
+### Experiment E results (2026-12-26)
+
+**Anchor pass: works.** The large seated people keep face, hair and clothes in all
+pictures, over the full 60 s:
+
+![anchors](img/2026-12-artefacts/exp_e_anchors.jpg)
+
+Change between neighbouring resets (LAB difference, blurred with sigma 10; the source
+row is real movement, i.e. the floor):
+
+| | All people | Front-left group | Centre person |
+|---|---|---|---|
+| D, last frame before each reset | 11.4 | 12.5 | 10.0 |
+| **Anchors** | **5.3** | **2.4** | **3.6** |
+| Source | 4.2 | 2.6 | 2.4 |
+
+- Moving people are soft or ghosted, mostly in the first frame of a group of four
+  (frame-to-frame change: 1.1 in the still half of the people pixels, 5.6 in the 15%
+  that move most). Still people are clean.
+- Background error is a little higher than in D's fresh segments (6.8 vs 5.8).
+- People who are only briefly visible are not anchored by this.
+
+**No blur: works.** s001-s002 from the same s000, D's prompts, one group only:
+
+| | s000 | s001 | s002 |
+|---|---|---|---|
+| Fine detail, D (blur 1) | 5.5 | 4.8 | 4.5 |
+| Fine detail, blur 0 | 5.5 | **5.6** | **5.7** |
+| Coarse texture far from skeleton, D | 7.4 | 7.0 | 7.2 |
+| Coarse texture far from skeleton, blur 0 | 7.4 | **6.2** | **6.2** |
+| Jump into the segment, D / blur 0 | - | 10.1 / 10.6 | 9.8 / 10.8 |
+
+![blur 1 vs blur 0](img/2026-12-artefacts/exp_e_noblur.jpg)
+
+The blur caused the softening. No blobs came back within three segments.
+
+**Shared prompts: stable, but thin.** The general prompt gives no number of people, and
+only 10 of 34 segment prompts are distinct. Harmless in the anchor pass.
+
+### Experiment F: full video tied to the anchors (s000-s005 successful)
+
+- Anchor pass first, once per video. More than 12 resets need several windows.
+- First segment of a group: the 4 anchor frames as known start (oldest one repeated to
+  fill the 5 context frames).
+- Last segment of a group: the same moment as known end. The known end must fill the
+  last latent (window frames 45-48). 44-frame segments fit; for 43-frame segments use
+  the last 3 anchor frames plus the last one repeated as padding.
+- `CONTEXT_BLUR=0`, `CONTEXT_RESET=3`, `PROMPT_MODE=shared`.
+- s000 starts from the anchor picture of frame 0, otherwise its people would have to
+  turn into the anchor people by the end of s002.
+- Colour reference per group: mean of its start and end anchor. Not one reference for
+  the whole video: the people's mean lightness rises from 42 to 46 over the anchors.
+  Neighbouring groups share an anchor, so their references differ by at most about 1.
+- Test s000-s005 first (one reset, about 3.5 h), then the full video (about 20 h).
+
+```bash
+bash scripts/run_exp_f.sh runs/exp_D runs/exp_E runs/exp_F               # s000-s005
+SEGMENTS=0 bash scripts/run_exp_f.sh runs/exp_D runs/exp_E runs/exp_F    # continue with all
+```
+
+Code: `scripts/prepare_anchor_tails.py` (anchors to known frames), `demo.py
+--end_context` (known end), `scripts/run_exp_f.sh`. Not part of `run_batch.sh` yet: that
+needs the conditioning of all segments before the first one is generated.
+
+Decide by: jump at the reset close to the jump inside a chain (D: 22.0 vs 7.4), no
+visible pull towards the anchor at the end of s002, fine detail flat over the group.
+
+### Experiment F results, s000-s005 (2026-12-26)
+
+- **The seated people stay the same across the reset** and through both groups.
+- **The remaining break moved.** Jump of the human pixels at the s002/s003 reset: 28.8
+  in D, 11.6 in F. But where the known end begins, 4 frames earlier, there is a new
+  snap (14.8 in s002, 15.4 in s005; background 7.6 against a usual 1.5). The model does
+  not steer towards the known end early enough.
+- **People who enter between two anchors are not anchored.** The centre person sits
+  down in s001 with an invented red hat and becomes the anchor person at the end of
+  s002.
+- No blobs. Fine detail rises along the groups (5.5 to 6.2 in s000-s002, 6.4 to 7.1 in
+  s003-s005; D: falls to 4.6): slight over-sharpening, to be watched in the full run.
+
+Fix for the snaps, after generation and without GPU: `scripts/smooth_joins.py` moves
+the frame on the other side of a join along the motion of the source video and mixes it
+in over 12 frames.
+
+| Jump, human pixels | Generated | Softened | Source |
+|---|---|---|---|
+| Segment starts s001-s005 | 7.0-11.6 | 1.1-3.8 | 1.9-4.4 |
+| Into the known end, s002 / s005 | 14.8 / 15.4 | 4.2 / 2.6 | 3.6 / 2.3 |
+| Background, all joins | 5.1-13.2 | 0.4-1.2 | |
+
+Mixed frames lose some fine detail (6.9 to 5.8, still above D's chained segments).
+Around frame 127, generated above, softened below:
+
+![join before and after softening](img/2026-12-artefacts/exp_f_join.jpg)
+
+`run_exp_f.sh` now writes the softened video (`ID_NNseg.mp4`) and the unsoftened one
+(`ID_NNseg_raw.mp4`). s008 is the first 43-frame segment with a known end; that case is
+covered by unit tests only so far.
 
 ### Follow-up ideas, noted before the results
 
@@ -292,7 +458,7 @@ such files may still pick the wrong stride.
 
 | # | Problem | Status |
 |---|---|---|
-| 1 | Artefacts build up along the carry-over chain in human regions | open: A/B/C done, B is best; run experiment D |
+| 1 | Artefacts build up along the carry-over chain in human regions | open: D is best so far; resets still visible, shared anchors and no blur both work in isolation (experiment E); groups tied to the anchors plus softened joins work on s000-s005 (experiment F); next: full video |
 | 3 | Segments without people fail the leak guard | fixed (DWPose second check, pass-through) |
 | 4 | Merged/missing masks and broken pose in crowded scenes; possible unmasked people | open, privacy-relevant |
 | 5 | `r_frame_rate` on VFR recordings doubled the stride and the playback speed | fixed (`avg_frame_rate`) |

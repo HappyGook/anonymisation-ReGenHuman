@@ -7,8 +7,8 @@
 #               SEGMENT_FRAMES - CONTEXT_FRAMES frames after sub-sampling; the
 #               shorter tail is kept                    (scripts/split_clips.py)
 #   3. prompt   one general Qwen3-VL prompt per video, then one per segment
-#               from the segment clip + general prompt + previous segment's
-#               prompt; model loaded once               (scripts/generate_prompt.py)
+#               (general prompt + action in the segment clip); model
+#               loaded once                             (scripts/generate_prompt.py)
 #   4. anonymise each segment as one clip with its own prompt, preceded by
 #               the last CONTEXT_FRAMES generated frames of the segment before
 #               (known frames, VACE mask 0); context + segment fit in one Wan
@@ -41,8 +41,9 @@
 #   CONTEXT_SOURCE_BG [1]  real background pixels in the carried frames (0 = off)
 #   POSE_CLIP [4]         cut skeleton strokes more than N px outside the human
 #                        mask ("off" = keep all)
-#   PROMPT_MODE [chained]  chained = general + previous prompt, no clothing or
-#                        identity details; independent = one caption per segment
+#   PROMPT_MODE [shared]  shared = one general prompt per video + the action of each
+#                        segment, no clothing or identity details;
+#                        independent = one full caption per segment
 #   INTERPOLATE [0]  KEEP_WORK [1]  RESUME [0]  LORA  PYTHON [python]
 #
 # Output layout (ID = <NNN>_<video-stem>, SEG = <ID>_s<KKK>):
@@ -50,7 +51,7 @@
 #   segments.txt            all segment files, one per line (prompt manifest)
 #   segments/SEG.mp4        source segments
 #   prompts/SEG.txt         per-segment prompt
-#   prompts/ID_general.txt  general prompt of the video (PROMPT_MODE=chained)
+#   prompts/ID_general.txt  general prompt of the video (PROMPT_MODE=shared)
 #   work/ID/sKKK/           demo.py work dir of one segment (output.mp4,
 #                           conditioning.mp4, frames, masks, meta.json, ...)
 #   raw/ID.mp4              joined generated video
@@ -96,9 +97,9 @@ CONTEXT_BLUR="${CONTEXT_BLUR:-}"
 CONTEXT_RESET="${CONTEXT_RESET:-3}"
 CONTEXT_SOURCE_BG="${CONTEXT_SOURCE_BG:-1}"
 POSE_CLIP="${POSE_CLIP:-4}"
-PROMPT_MODE="${PROMPT_MODE:-chained}"
-if [[ "$PROMPT_MODE" != "chained" && "$PROMPT_MODE" != "independent" ]]; then
-    echo "PROMPT_MODE must be chained or independent" >&2
+PROMPT_MODE="${PROMPT_MODE:-shared}"
+if [[ "$PROMPT_MODE" != "shared" && "$PROMPT_MODE" != "independent" ]]; then
+    echo "PROMPT_MODE must be shared or independent" >&2
     exit 1
 fi
 SPLIT_FRAMES=$((SEGMENT_FRAMES - CONTEXT_FRAMES))
@@ -275,8 +276,8 @@ PROMPT_ARGS=(
     --name-by-stem
     --output-dir "$OUTPUT_DIR/prompts"
 )
-if [[ "$PROMPT_MODE" == "chained" ]]; then
-    PROMPT_ARGS+=(--chain-videos "$MANIFEST")
+if [[ "$PROMPT_MODE" == "shared" ]]; then
+    PROMPT_ARGS+=(--general-videos "$MANIFEST")
 else
     PROMPT_ARGS+=(--style-reference assets/examples/sample_caption.txt)
 fi
